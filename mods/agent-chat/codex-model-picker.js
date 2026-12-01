@@ -2,6 +2,40 @@ const MODEL_PICKER = /^\s*(?:Select Model(?: and Effort)?|Select Reasoning Level
 const MODEL_CHANGE = /^•\s+Model changed to (\S+)(?:\s+([\w-]+))?(?:\s+for\s+.+)?\.?$/i;
 const MODEL_ERROR = /^(?:[•✕!]\s*)?(?:Reasoning level \S+ is unavailable|Model \S+ is unavailable|Model arguments are unavailable|Session is still starting; try \/model)\b/i;
 
+/**
+ * Queries the Codex app server over stdio. Keep stdin open through the matching
+ * reply so startup or model discovery can take longer than a fixed sleep.
+ * Run under sh with an exec timeout to bound an unresponsive server.
+ */
+export const CODEX_MODEL_DISCOVERY = String.raw`
+command -v codex >/dev/null || exit 1
+pipes=$(mktemp -d) || exit 1
+server=
+trap 'if [ -n "$server" ]; then kill "$server" 2>/dev/null; wait "$server" 2>/dev/null; fi; rm -f "$pipes/in" "$pipes/out"; rmdir "$pipes" 2>/dev/null' 0
+trap 'exit 1' HUP INT TERM
+mkfifo "$pipes/in" "$pipes/out" || exit 1
+codex app-server <"$pipes/in" >"$pipes/out" &
+server=$!
+exec 3>"$pipes/in" 4<"$pipes/out"
+rm -f "$pipes/in" "$pipes/out"
+rmdir "$pipes"
+
+read_reply() {
+  while IFS= read -r line <&4; do
+    printf '%s\n' "$line"
+    if printf '%s\n' "$line" | grep -Eq "\"id\"[[:space:]]*:[[:space:]]*$1[[:space:]]*[,}]"; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"herdr","version":"1.0"}}}' >&3
+read_reply 1 || exit 1
+printf '%s\n' '{"jsonrpc":"2.0","method":"initialized"}' '{"jsonrpc":"2.0","id":2,"method":"model/list","params":{}}' >&3
+read_reply 2
+`;
+
 /** Extracts the version of the Codex executable that supplied the catalogue. */
 export function codexAppServerVersion(stdout) {
   for (const line of stdout.split("\n")) {

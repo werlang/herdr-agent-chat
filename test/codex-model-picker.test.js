@@ -1,12 +1,19 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { promisify } from "node:util";
 import {
   applyCodexModel,
+  CODEX_MODEL_DISCOVERY,
   codexAppServerVersion,
   codexModelEffort,
   codexScreenModel,
   codexSupportsInlineModel,
 } from "../mods/agent-chat/codex-model-picker.js";
+import { parseCodexModelsResponse } from "../mods/agent-chat/transcript-blocks.js";
 
 const terra = {
   slug: "gpt-6.1-terra",
@@ -16,6 +23,41 @@ const terra = {
 };
 const sol = { slug: "gpt-6.2-sol", display_name: "GPT-6.2-Sol", default_reasoning_level: "low" };
 const models = [sol, terra];
+
+test("Codex discovery waits for a slow catalogue and receives reasoning levels", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "codex-picker-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  // The fake server waits longer than the old 500 ms input lifetime and
+  // behaves like a stdio server that shuts down as soon as its client leaves.
+  await writeFile(join(directory, "codex"), `#!${process.execPath}
+const readline = require("node:readline");
+const input = readline.createInterface({ input: process.stdin });
+let initialized = false;
+input.on("close", () => process.exit(0));
+input.on("line", (line) => {
+  const request = JSON.parse(line);
+  if (request.method === "initialize") {
+    console.log(JSON.stringify({ id: 1, result: { userAgent: "herdr/0.172.0" } }));
+  } else if (request.method === "initialized") {
+    initialized = true;
+  } else if (initialized && request.method === "model/list") {
+    setTimeout(() => console.log(JSON.stringify({ id: 2, result: { data: [{
+      model: "gpt-6.2-sol", displayName: "GPT-6.2-Sol", defaultReasoningEffort: "medium",
+      supportedReasoningEfforts: [{ reasoningEffort: "medium" }, { reasoningEffort: "ultra" }]
+    }] } })), 750);
+  }
+});
+`, { mode: 0o755 });
+
+  const { stdout } = await promisify(execFile)("sh", ["-c", CODEX_MODEL_DISCOVERY], {
+    env: { ...process.env, PATH: `${directory}:${process.env.PATH}` },
+    timeout: 5_000,
+  });
+  assert.equal(codexAppServerVersion(stdout), "0.172.0");
+  const [model] = parseCodexModelsResponse(stdout);
+  assert.equal(model?.slug, "gpt-6.2-sol");
+  assert.deepEqual(model.supported_reasoning_levels.map(({ effort }) => effort), ["medium", "ultra"]);
+});
 
 test("Codex applies one inline command for a model switch or an effort-only switch", async () => {
   for (const [effortOnly, initial, effort, command, confirmed] of [

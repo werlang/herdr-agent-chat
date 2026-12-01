@@ -74,7 +74,7 @@ import { CLIPBOARD_SCRIPT, deliverMessage, imageMarker, imagesIn, nextImageNumbe
 import { ClaudeTranscript } from "./claude-transcript.js";
 import { OpenCodeTranscript } from "./opencode-transcript.js";
 import { CodexTranscript } from "./codex-transcript.js";
-import { applyCodexModel, codexAppServerVersion, codexModelEffort, codexScreenModel, codexSupportsInlineModel } from "./codex-model-picker.js";
+import { applyCodexModel, CODEX_MODEL_DISCOVERY, codexAppServerVersion, codexModelEffort, codexScreenModel, codexSupportsInlineModel } from "./codex-model-picker.js";
 import { resolveOpenCodeModel } from "./opencode-data.js";
 import { attachOpenCodeSession, openCodeModelRef } from "./opencode-attach.js";
 import { runSessionCommand, sessionCommands } from "./session-commands.js";
@@ -4011,17 +4011,19 @@ export default class AgentChat extends View {
     });
   }
 
-  /** Discovers models and capabilities by running the active harness's own command. */
+  /** Discovers models for the current terminal, caching successful Codex queries for a minute. */
   refreshModels(cx, force = false) {
     const terminal = this.terminal;
-    if (this.modelsTerminal !== this.terminal) {
-      this.modelsTerminal = this.terminal;
+    if (this.modelsLoading) return;
+    if (this.modelsTerminal !== terminal) {
+      this.modelsTerminal = terminal;
       this.modelsAt = 0;
     }
-    if (this.modelsLoading) return;
-    if (!force && this.modelsAt && Date.now() - this.modelsAt < 60_000) return;
-    const app = agentApp(findAgent(this.terminal));
+    const age = Date.now() - this.modelsAt;
+    const app = agentApp(findAgent(terminal));
     if (!app) return;
+    const retryDelay = app === "codex" && this.codexCatalogueVersion?.terminal !== terminal ? 5_000 : 60_000;
+    if (!force && this.modelsAt && age < retryDelay) return;
     this.modelsLoading = true;
     cx.notify();
     const on = terminalMachine(this.terminal) ?? spaces().find((s) => s.active)?.machine ?? null;
@@ -4049,13 +4051,13 @@ export default class AgentChat extends View {
             this.providers = Object.fromEntries(data.map((p) => [p.id, p.name || p.id]));
           }
         } else if (app === "codex") {
-          const cmd =
-            '(printf \'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"herdr","version":"1.0"}}}\\n{"jsonrpc":"2.0","method":"initialized"}\\n{"jsonrpc":"2.0","id":2,"method":"model/list","params":{}}\\n\'; sleep 0.5) | codex app-server 2>/dev/null';
-          const res = await exec("sh", ["-lc", cmd], { on });
+          const res = await exec("sh", ["-lc", CODEX_MODEL_DISCOVERY], { on: terminalMachine(terminal), timeout: 10_000 });
           if (res.code === 0 && res.stdout && terminal === this.terminal) {
             const parsed = parseCodexModelsResponse(res.stdout);
-            if (parsed.length > 0) this.codexModels = parsed;
-            this.codexCatalogueVersion = { terminal, value: codexAppServerVersion(res.stdout) };
+            if (parsed.length > 0) {
+              this.codexModels = parsed;
+              this.codexCatalogueVersion = { terminal, value: codexAppServerVersion(res.stdout) };
+            }
           }
         } else if (app === "antigravity" || app === "agy") {
           const res = await exec("sh", ["-lc", "agy models 2>/dev/null"], { on });
@@ -4068,7 +4070,7 @@ export default class AgentChat extends View {
         // Keep the last good catalogue
       } finally {
         this.modelsLoading = false;
-        this.modelsAt = Date.now();
+        if (terminal === this.terminal) this.modelsAt = Date.now();
         cx.notify();
       }
     });
@@ -4281,8 +4283,9 @@ export default class AgentChat extends View {
 
     const codexState = isCodex ? this.currentCodexModelInfo() : null;
     const currentCodexModel = this.codexModels.find((m) => m.slug === codexState?.model);
-    const codexVersion = this.codexCatalogueVersion?.terminal === this.terminal ? this.codexCatalogueVersion.value : null;
-    const codexInline = isCodex && codexSupportsInlineModel(this.currentCodexScreen(), codexVersion);
+    const hasCodexCatalogue = this.codexCatalogueVersion?.terminal === this.terminal;
+    const codexInline = isCodex && hasCodexCatalogue &&
+      codexSupportsInlineModel(this.currentCodexScreen(), this.codexCatalogueVersion.value);
 
     const totalModelCount = isClaude
       ? this.claudeModels.length
@@ -4509,6 +4512,11 @@ export default class AgentChat extends View {
           el.child(svg("mods/agent-chat/icons/check.svg").size(13).text_color(t.accent))
         );
     });
+    const emptyEffortNote = this.modelsLoading
+      ? "Loading model details…"
+      : isCodex && !codexInline
+      ? "Choose an effort in Codex’s native picker."
+      : "This model has no effort levels.";
 
     return v_flex()
       .id("model-menu")
@@ -4617,7 +4625,7 @@ export default class AgentChat extends View {
                     .px(8)
                     .text_size(11)
                     .text_color(t.dim)
-                    .child(this.modelsLoading ? "Loading model details…" : "This model has no effort levels.")
+                    .child(emptyEffortNote)
                 )
               )
           )
