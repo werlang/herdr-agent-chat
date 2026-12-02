@@ -78,11 +78,14 @@ test("selected files become readable paths in the prompt, interleaved with nativ
     read: async () => screen,
     keys: async (keys) => { events.push(keys); },
     wait: async () => {},
+    onSubmit: (prompt) => { events.push(["submit", prompt]); },
   });
   assert.deepEqual(events, [
     ["transfer", 3], ["transfer", 4], ["transfer", 2],
     ["paste", 'Read "/tmp/Project Notes.pdf" "/tmp/source.js" and compare '],
-    ["paste", "/tmp/preview.png"], ["enter"],
+    ["paste", "/tmp/preview.png"],
+    ["submit", 'Read "/tmp/Project Notes.pdf" "/tmp/source.js" and compare  [Image #1] '],
+    ["enter"],
   ]);
 });
 

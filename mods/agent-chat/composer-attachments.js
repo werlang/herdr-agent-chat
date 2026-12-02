@@ -78,20 +78,23 @@ export function screenImageCount(screen) {
  * @param {(keys: string[]) => Promise<any>} o.keys
  * @param {(ms: number) => Promise<any>} o.wait
  * @param {() => boolean} o.idle whether Esc cannot interrupt a turn
+ * @param {(prompt: string) => void} [o.onSubmit] reports the assembled prompt just before Enter
  */
-export async function deliverMessage({ text, attachments, put, paste, read, keys, wait, idle }) {
+export async function deliverMessage({ text, attachments, put, paste, read, keys, wait, idle, onSubmit }) {
   const parts = splitMessage(text, attachments);
   const paths = new Map();
   for (const part of parts) {
     if (part.attachment) paths.set(part.attachment, await put(part.attachment));
   }
   let typed = 0;
+  let submitted = "";
   let pendingText = "";
   const pasteText = async () => {
     // Control characters would end the paste or act as keys.
     const clean = pendingText.replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "");
     pendingText = "";
     typed += [...clean].length;
+    submitted += clean;
     if (clean) await paste(clean);
   };
   try {
@@ -119,6 +122,7 @@ export async function deliverMessage({ text, attachments, put, paste, read, keys
         if (!attached) await wait(200);
       }
       if (!attached) throw new Error("The agent did not attach the image, so nothing was sent");
+      submitted += " [Image #1] ";
     }
     await pasteText();
   } catch (err) {
@@ -130,5 +134,6 @@ export async function deliverMessage({ text, attachments, put, paste, read, keys
     }
     throw err;
   }
+  onSubmit?.(submitted);
   await keys(["enter"]);
 }

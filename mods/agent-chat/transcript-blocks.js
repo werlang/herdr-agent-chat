@@ -1237,7 +1237,8 @@ export function estimateBlockHeight(block, expandedSet, columnWidth = 760) {
     const raw = block.isLong && !open ? (block.preview ?? block.text ?? "") : (block.text ?? "");
     const lines = String(raw).split("\n");
     const wrapped = lines.reduce((sum, l) => sum + Math.max(1, Math.ceil(l.length / 62)), 0);
-    return 24 + 20 + (block.from ? 18 : 0) + (block.isLong ? 24 : 0) + wrapped * 22;
+    const statusHeight = block.provisional ? 17 : 0;
+    return 24 + 20 + (block.from ? 18 : 0) + statusHeight + (block.isLong ? 24 : 0) + wrapped * 22;
   }
 
   if (block.type === "assistant") {

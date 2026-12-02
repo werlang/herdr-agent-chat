@@ -74,6 +74,8 @@ import { promoteQueuedMessage } from "./steer.js";
 import {
   CLIPBOARD_SCRIPT, attachmentMarker, attachmentsIn, deliverMessage, nextAttachmentNumber, removeAttachmentMarker,
 } from "./composer-attachments.js";
+import { restoreQueuedText, snapshotQueuedAttachments } from "./queued-message.js";
+import { acknowledgePendingMessages, newUserTurns, submittedPrompt } from "./pending-message.js";
 import { ClaudeTranscript } from "./claude-transcript.js";
 import { OpenCodeTranscript } from "./opencode-transcript.js";
 import { CodexTranscript } from "./codex-transcript.js";
@@ -501,10 +503,11 @@ export default class AgentChat extends View {
     this.hasFileEditor = false;
     this._restoredScrollFor = null;
     this.sendMode = this.loadSendMode();
-    this.messageQueues = new Map();
-    this.pendingSteers = new Map();
-    this._drainingQueue = false;
-    /** Image messages being typed into a terminal right now. */
+    this.pendingMessages = new Map();
+    this._pendingMessageId = 0;
+    this._activeQueuedMessageId = null;
+    this._preparingQueuedMessages = new Set();
+    /** Attachment references held by sends between the composer and the terminal. */
     this._sendingTexts = new Set();
     this._sendingAttachments = false;
 
@@ -648,7 +651,7 @@ export default class AgentChat extends View {
    */
   pruneTerminalCaches(maxEntries = 25) {
     const live = new Set(terminals().map((t) => t.address));
-    const caches = [this.transcriptCache, this.historyCache, this.rawHistoryCache, this.terminalMetaCache];
+    const caches = [this.transcriptCache, this.historyCache, this.rawHistoryCache, this.terminalMetaCache, this.pendingMessages];
     for (const cache of caches) {
       if (live.size > 0) {
         for (const key of cache.keys()) {
@@ -678,6 +681,7 @@ export default class AgentChat extends View {
     const term = terminals().find((t) => t.address === address);
     const createdMs = term?.created_ms || 0;
     if (this.terminalMetaCache.get(address) !== createdMs) {
+      if (this.terminalMetaCache.has(address)) this.pendingMessages.delete(address);
       this.terminalMetaCache.set(address, createdMs);
       this.historyCache.delete(address);
       this.rawHistoryCache.delete(address);
@@ -833,6 +837,7 @@ export default class AgentChat extends View {
       const term = terminals().find((t) => t.address === this.terminal);
       const createdMs = term?.created_ms || 0;
       if (this.terminalMetaCache.get(this.terminal) !== createdMs) {
+        if (this.terminalMetaCache.has(this.terminal)) this.pendingMessages.delete(this.terminal);
         this.terminalMetaCache.set(this.terminal, createdMs);
         this.historyCache.delete(this.terminal);
         this.rawHistoryCache.delete(this.terminal);
@@ -1067,7 +1072,7 @@ export default class AgentChat extends View {
    * pill changes.
    */
   applyBlocks(blocks, cx) {
-    const steersCleared = this.reconcilePendingSteers(blocks);
+    const messagesConfirmed = this.reconcilePendingMessages(blocks);
     if (this._readFor !== this.terminal) {
       // The first read for this terminal landed: the empty state may now say
       // "start the conversation" instead of "loading".
@@ -1077,7 +1082,7 @@ export default class AgentChat extends View {
     const blockKeys = blocks.map((b) => b.key).join(",");
     const signature = `${this.status}|${blockKeys}`;
     if (signature === this._signature) {
-      if (steersCleared) cx.notify();
+      if (messagesConfirmed) cx.notify();
       return;
     }
     const contentChanged = blockKeys !== this._blockKeys;
@@ -1263,8 +1268,9 @@ export default class AgentChat extends View {
   /**
    * Returns to the live tail (`scrollFromBottom = 0`).
    * @param {any} cx
+   * @param {{restoreTerminal?: boolean}} [options] skip terminal paging when a send is about to start
    */
-  returnToLive(cx) {
+  returnToLive(cx, { restoreTerminal = true } = {}) {
     this._pendingPrepend = null;
     this.readingBlocks = null;
     this.readingStart = 0;
@@ -1275,7 +1281,7 @@ export default class AgentChat extends View {
     this._drawnStatus = this.status;
     this.scrollY = this.currentFeedLayout().maxScroll;
     this.saveScrollState();
-    if (this._cliPageUps > 0 && this.terminal && !this.demo) {
+    if (restoreTerminal && this._cliPageUps > 0 && this.terminal && !this.demo) {
       const count = Math.min(this._cliPageUps, 12);
       const terminal = this.terminal;
       this._cliPageUps = 0;
@@ -1421,7 +1427,10 @@ export default class AgentChat extends View {
   currentFeedLayout() {
     const frozen = this.readingBlocks;
     const start = frozen ? this.readingStart : this.windowStart;
-    const visible = frozen || this.blocks.slice(this.windowStart);
+    const visible = frozen || [
+      ...this.blocks.slice(this.windowStart),
+      ...this.currentPendingMessages().map(({ row }) => row),
+    ];
     const vh = this._feedHeight > 0 ? this._feedHeight : 600;
     const colW = Math.min(COLUMN, this._feedWidth > 0 ? this._feedWidth : COLUMN);
     const canFetchTranscript = Boolean(this.transcript?.hasEarlier) && !this.demo;
@@ -1599,7 +1608,7 @@ export default class AgentChat extends View {
 
   /** Releases attachments once the draft, queue, and in-flight sends stop using them. */
   pruneAttachments() {
-    const texts = [this.input.value() || "", ...this._sendingTexts, ...[...this.messageQueues.values()].flat()];
+    const texts = [this.input.value() || "", ...Array.from(this._sendingTexts, (send) => send.text)];
     for (const [n, entry] of this.attachments) {
       if (!texts.some((text) => text.includes(attachmentMarker(n, entry.kind)))) this.attachments.delete(n);
     }
@@ -1607,10 +1616,16 @@ export default class AgentChat extends View {
 
   /** Adds removable tokens at the cursor and keeps their paths until send. */
   stageAttachment(entry) {
-    const n = nextAttachmentNumber(this.attachments);
-    this.attachments.set(n, entry);
+    const n = this.registerAttachment(entry);
     const text = attachmentMarker(n, entry.kind);
     this.input.replace_with_token({ id: `attachment-${n}-${Date.now()}`, text, label: entry.name || text });
+    return n;
+  }
+
+  /** Reserves an attachment number in the local composer. */
+  registerAttachment(entry) {
+    const n = nextAttachmentNumber(this.attachments);
+    this.attachments.set(n, entry);
     return n;
   }
 
@@ -1648,7 +1663,7 @@ export default class AgentChat extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        await entry.path;
+        entry.path = await entry.path;
       } catch (err) {
         if (this.attachments.get(n) === entry) this.removeAttachment(n, cx);
         this.flashNotice(err, cx);
@@ -1675,15 +1690,17 @@ export default class AgentChat extends View {
   }
 
   /** Transfers the draft's files to the agent's machine and submits the message. */
-  async sendAttachmentsToTerminal(text, terminal, cx) {
+  async sendAttachmentsToTerminal(text, terminal, cx, attachments, onSubmit) {
     if (this.status === "blocked" && terminal === this.terminal) throw new Error("Answer the agent's prompt before sending attachments");
-    this._sendingTexts.add(text);
+    const send = { text };
+    if (attachments === this.attachments) this._sendingTexts.add(send);
     try {
       await deliverMessage({
         text,
-        attachments: this.attachments,
+        attachments,
+        onSubmit,
         put: async (n) => {
-          const file = await this.attachments.get(n).path;
+          const file = await attachments.get(n).path;
           const { path } = JSON.parse((await hcOrThrow(["put", terminal, file, "--json"])).stdout);
           if (typeof path !== "string" || !path) throw new Error("The file transfer returned no path");
           return path;
@@ -1699,7 +1716,7 @@ export default class AgentChat extends View {
         idle: () => ["idle", "done"].includes(findAgent(terminal)?.status),
       });
     } finally {
-      this._sendingTexts.delete(text);
+      this._sendingTexts.delete(send);
     }
   }
 
@@ -1707,15 +1724,23 @@ export default class AgentChat extends View {
    * Sends text to the given terminal, running `hc send` on the target machine
    * when remote so `hc` does not wrap the message in `<hc from="…/ppid:…">`.
    */
-  async sendTextToTerminal(text, { force = false, terminal = this.terminal, cx = null } = {}) {
+  async sendTextToTerminal(text, {
+    force = false,
+    terminal = this.terminal,
+    cx = null,
+    attachments = this.attachments,
+    pending = null,
+  } = {}) {
     if (this.openCodeAttaching.has(terminal)) throw new Error("OpenCode is switching model, try again in a moment");
     if (this.sessionSwitching.has(terminal)) throw new Error("Finish the session change in the terminal first");
     // A plain message must not land inside one still being typed.
     if (this._sendingAttachments) throw new Error("Still attaching files, try again in a moment");
-    if (cx && attachmentsIn(text, this.attachments).length) {
+    if (cx && attachmentsIn(text, attachments).length) {
       this._sendingAttachments = true;
       try {
-        await this.sendAttachmentsToTerminal(text, terminal, cx);
+        await this.sendAttachmentsToTerminal(text, terminal, cx, attachments, (prompt) => {
+          if (pending) pending.expected = submittedPrompt(prompt);
+        });
       } finally {
         this._sendingAttachments = false;
       }
@@ -1761,182 +1786,241 @@ export default class AgentChat extends View {
     cx.notify();
   }
 
+  /** Keys the persisted queue to the terminal's incarnation so reused addresses stay separate. */
+  queueKey(terminal = this.terminal) {
+    const term = terminals().find((entry) => entry.address === terminal);
+    return term ? `agent-chat.queue.${JSON.stringify([terminal, term.created_ms ?? null])}` : null;
+  }
+
+  /** Reads the canonical queue from Herdr so every panel sees the same entries. */
+  readQueue(key) {
+    if (!key) return [];
+    const messages = shared(key);
+    return Array.isArray(messages) ? messages : [];
+  }
+
   /** Returns queued messages for the current terminal. */
   currentQueue() {
-    return (this.terminal && this.messageQueues.get(this.terminal)) || [];
+    return this.readQueue(this.queueKey());
   }
 
-  /** Returns in-flight steer messages for the current terminal that have not appeared in the feed yet. */
-  currentPendingSteers() {
-    return (this.terminal && this.pendingSteers.get(this.terminal)) || [];
+  /** Updates a queued entry by id after asynchronous work, preserving other edits to the queue. */
+  replaceQueuedMessage(key, id, replacement) {
+    const messages = this.readQueue(key);
+    const index = messages.findIndex((entry) => entry.id === id);
+    if (index === -1) return;
+    messages.splice(index, 1, ...replacement);
+    setShared(key, messages);
   }
 
-  /** Tracks a steer message sent while working so it stays visible until it lands in the feed. */
-  addPendingSteer(terminal, text) {
-    if (!terminal || !text) return null;
-    let list = this.pendingSteers.get(terminal);
-    if (!list) {
-      list = [];
-      this.pendingSteers.set(terminal, list);
+  /** Saves the queue before clearing the composer, even if a clipboard image is still being saved. */
+  enqueueMessage(text, cx) {
+    const key = this.queueKey();
+    if (!key) {
+      this.flashNotice("Wait for the terminal to reconnect before queueing", cx);
+      cx.notify();
+      return;
     }
-    const entry = {
+    const id = `${Date.now()}-${Math.random()}`;
+    const attachments = snapshotQueuedAttachments(text, this.attachments);
+    const message = {
+      id,
       text,
-      norm: text.replace(/\s+/g, " ").trim(),
-      at: Date.now(),
-      baseUserCount: this.blocks.filter((b) => b.type === "user").length,
+      attachments: attachments.map((file) => ({ ...file, path: typeof file.path === "string" ? file.path : null })),
     };
-    list.push(entry);
+    setShared(key, [...this.readQueue(key), message]);
+    this.input.set_value("");
+    this.pruneAttachments();
+    cx.notify();
+    if (message.attachments.some((file) => !file.path)) {
+      this._preparingQueuedMessages.add(id);
+      cx.spawn(async (cx) => {
+        try {
+          const paths = await Promise.allSettled(attachments.map((file) => file.path));
+          message.attachments = message.attachments.map((file, index) => ({
+            ...file, path: paths[index].status === "fulfilled" ? paths[index].value : null,
+          }));
+          this.replaceQueuedMessage(key, id, [message]);
+          const failure = paths.find((path) => path.status === "rejected");
+          if (failure) this.flashNotice(failure.reason, cx);
+        } finally {
+          this._preparingQueuedMessages.delete(id);
+          cx.notify();
+        }
+      });
+    }
+  }
+
+  /** Returns local sends still waiting for a corresponding terminal turn. */
+  currentPendingMessages(terminal = this.terminal) {
+    return this.pendingMessages.get(terminal) || [];
+  }
+
+  /** Places a provisional user row at the tail while the real send runs. */
+  addPendingMessage(terminal, text, cx, { withAttachments, follow }) {
+    // Native session commands can change the screen without recording a user turn.
+    if (!withAttachments && /^\/(?:model|models|effort|new|resume|sessions|clear|compact|help)(?:\s|$)/i.test(text)) return null;
+    const key = `pending-user-${++this._pendingMessageId}`;
+    const row = { type: "user", key, ekey: key, text, provisional: "Sending…" };
+    annotateRows([row]);
+    const entry = {
+      row,
+      expected: withAttachments ? null : submittedPrompt(text),
+    };
+    this.pendingMessages.set(terminal, [...this.currentPendingMessages(terminal), entry]);
+    if (follow) {
+      this._restoredScrollFor = terminal;
+      this.returnToLive(cx, { restoreTerminal: false });
+    } else if (!this.pinned) {
+      this.hasPending = true;
+    }
+    cx.notify();
     return entry;
   }
 
-  /** Dismisses a pending steer entry from the UI strip. */
-  removePendingSteer(index, cx) {
-    const list = this.currentPendingSteers();
-    if (index < 0 || index >= list.length) return;
-    list.splice(index, 1);
-    cx.notify();
+  /** Removes a failed provisional send without changing the recorded transcript. */
+  removePendingMessage(terminal, entry) {
+    if (!entry) return;
+    this.expanded.delete(entry.row.ekey);
+    const remaining = this.pendingMessages.get(terminal)?.filter((message) => message !== entry);
+    if (remaining?.length) this.pendingMessages.set(terminal, remaining);
+    else this.pendingMessages.delete(terminal);
   }
 
-  /** Clears pending steer messages once a matching user turn appears in the feed. */
-  reconcilePendingSteers(blocks) {
-    if (!this.terminal) return false;
-    const list = this.pendingSteers.get(this.terminal);
-    if (!list || list.length === 0) return false;
-    const userBlocks = blocks.filter((b) => b.type === "user");
-    const before = list.length;
-    const remaining = list.filter((entry) => {
-      for (let i = Math.min(entry.baseUserCount, userBlocks.length); i < userBlocks.length; i++) {
-        const text = String(userBlocks[i]?.text || "").replace(/\s+/g, " ").trim();
-        if (text === entry.norm || (entry.norm && text.includes(entry.norm))) return false;
-      }
-      return true;
-    });
-    if (remaining.length === before) return false;
-    if (remaining.length === 0) this.pendingSteers.delete(this.terminal);
-    else this.pendingSteers.set(this.terminal, remaining);
+  /** Replaces provisional rows when matching new user turns arrive. */
+  reconcilePendingMessages(blocks) {
+    const entries = this.currentPendingMessages();
+    if (!entries.length) return false;
+    const remaining = acknowledgePendingMessages(entries, newUserTurns(this.blocks, blocks));
+    if (remaining.length === entries.length) return false;
+    for (const entry of entries) {
+      if (!remaining.includes(entry)) this.expanded.delete(entry.row.ekey);
+    }
+    if (remaining.length) this.pendingMessages.set(this.terminal, remaining);
+    else this.pendingMessages.delete(this.terminal);
     return true;
   }
 
-  /** Removes a queued message at `index` for the current terminal. */
-  removeQueued(index, cx) {
-    const queue = this.currentQueue();
-    if (index < 0 || index >= queue.length) return;
-    queue.splice(index, 1);
+  /** Removes a queued message from persisted storage. */
+  removeQueued(id, cx) {
+    if (id === this._activeQueuedMessageId) return;
+    this.replaceQueuedMessage(this.queueKey(), id, []);
     cx.notify();
   }
 
-  /** Pulls a queued message back into the composer input so it can be edited. */
-  editQueued(index, cx) {
-    const queue = this.currentQueue();
-    if (index < 0 || index >= queue.length) return;
-    const [text] = queue.splice(index, 1);
-    const existing = (this.input.value() || "").trim();
+  /** Pulls a saved message into the draft, allocating fresh attachment markers. */
+  editQueued(id, cx) {
+    if (id === this._activeQueuedMessageId) return;
+    const key = this.queueKey();
+    const message = this.readQueue(key).find((entry) => entry.id === id);
+    if (!message) return;
+    const text = restoreQueuedText(message, (file) => this.registerAttachment(file));
+    const existing = this.input.value() || "";
     this.input.set_value(existing ? `${text}\n${existing}` : text);
+    this.replaceQueuedMessage(key, id, []);
+    if (message.attachments.some((file) => !file.path)) {
+      this.flashNotice("Attach the missing files again before sending", cx);
+    }
     cx.notify();
   }
 
-  /** Immediately sends a specific queued message (steering the agent). */
-  sendQueuedNow(index, cx) {
+  /** Claims and sends a saved queue entry. Manual sends may retry a reported failure. */
+  dispatchQueued(id, cx, { steer = false } = {}) {
     const terminal = this.terminal;
-    const queue = this.currentQueue();
-    if (!terminal || this.screenChoice() || index < 0 || index >= queue.length) return;
-    const [text] = queue.splice(index, 1);
-    const steerEntry = this.status === "working" ? this.addPendingSteer(terminal, text) : null;
-    cx.notify();
-    cx.spawn(async (cx) => {
-      try {
-        await this.sendTextToTerminal(text, { terminal, cx, force: this.status === "blocked" });
-        if (steerEntry) await this.steerSent(terminal, text, cx);
-        this.returnToLive(cx);
-        await this.update(cx);
-      } catch (err) {
-        if (steerEntry) {
-          const list = this.pendingSteers.get(terminal);
-          const idx = list ? list.indexOf(steerEntry) : -1;
-          if (idx >= 0) list.splice(idx, 1);
-        }
-        queue.unshift(text);
-        this.flashNotice(err, cx);
-      }
-      cx.notify();
-    });
-  }
+    if (this._activeQueuedMessageId || this._sendingAttachments || this.screenChoice()) return;
+    if (this.openCodeAttaching.has(terminal) || this.sessionSwitching.has(terminal)) return;
+    const key = this.queueKey();
+    const queue = this.readQueue(key);
+    if (queue.some((entry) => entry.sending)) return;
+    const message = queue.find((entry) => entry.id === id);
+    if (!message || (!steer && message.failed) || message.attachments.some((file) => !file.path)) return;
 
-  /** Dispatches the next queued message once the agent is ready for another turn. */
-  drainQueue(cx) {
-    if (this._drainingQueue || this._sendingAttachments || this.demo || !this.terminal || this.openCodeAttaching.has(this.terminal)) return;
-    if (this.screenChoice()) return;
-    if (this.status === "working" || this.status === "blocked" || this.status === "error") return;
-    const terminal = this.terminal;
-    const queue = this.messageQueues.get(terminal);
-    if (!queue || queue.length === 0) return;
-    const next = queue.shift();
-    this._drainingQueue = true;
+    // Persist the claim before contacting the terminal. A reload leaves an entry for review.
+    this.replaceQueuedMessage(key, id, [{ ...message, sending: true }]);
+    this._activeQueuedMessageId = id;
+    const { text } = message;
+    const attachments = new Map(message.attachments.map((file) => [file.number, file]));
+    const promote = steer && this.status === "working" && !attachments.size;
+    const force = steer && this.status === "blocked";
+    const pending = this.addPendingMessage(terminal, text, cx, { withAttachments: attachments.size > 0, follow: steer });
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        await this.sendTextToTerminal(next, { terminal, cx });
-        this.returnToLive(cx);
-        await this.update(cx);
-      } catch (err) {
-        if (attachmentsIn(next, this.attachments).length) {
-          // Back to the draft: the queue would type it again on every poll.
-          const draft = (this.input.value() || "").trim();
-          this.input.set_value(draft ? `${next}\n${draft}` : next);
-        } else {
-          queue.unshift(next);
+        const agent = findAgent(terminal);
+        if (this.queueKey(terminal) !== key || !agent) throw new Error("The queued message's agent is unavailable");
+        if (!steer && !["idle", "done"].includes(agent.status)) {
+          this.replaceQueuedMessage(key, id, [message]);
+          this.removePendingMessage(terminal, pending);
+          return;
         }
+        await this.sendTextToTerminal(text, { terminal, cx, attachments, force, pending });
+        this.replaceQueuedMessage(key, id, []);
+        if (pending) pending.row.provisional = "Awaiting terminal…";
+        if (promote) await this.steerSent(terminal, text, cx);
+        if (this.terminal === terminal) {
+          if (this.pinned && this._cliPageUps > 0) this.returnToLive(cx);
+          await this.update(cx);
+        }
+      } catch (err) {
+        this.removePendingMessage(terminal, pending);
+        this.replaceQueuedMessage(key, id, [{ ...message, failed: true }]);
         this.flashNotice(err, cx);
       } finally {
-        this._drainingQueue = false;
+        this._activeQueuedMessageId = null;
         cx.notify();
       }
     });
   }
 
-  /** Sends the composer input, including attachments, to the agent terminal, or queues while working. */
+  /** Dispatches the next queued message once the agent is ready for another turn. */
+  drainQueue(cx) {
+    if (this.demo || this._activeQueuedMessageId || !["idle", "done"].includes(this.status)) return;
+    if (!["idle", "done"].includes(findAgent(this.terminal)?.status)) return;
+    const [next] = this.currentQueue();
+    if (next) this.dispatchQueued(next.id, cx);
+  }
+
+  /** Shows the submitted draft immediately and restores it on delivery failure. */
   send(cx) {
-    const val = (this.input.value() || "").trim();
+    const draft = this.input.value() || "";
+    const val = draft.trim();
     if (this.demo || !this.terminal || this.screenChoice() || !val) return;
     if (this.status === "working" && this.sendMode === "queue") {
-      let queue = this.messageQueues.get(this.terminal);
-      if (!queue) {
-        queue = [];
-        this.messageQueues.set(this.terminal, queue);
-      }
-      queue.push(val);
-      this.input.set_value("");
-      cx.notify();
+      this.enqueueMessage(val, cx);
       return;
     }
     const terminal = this.terminal;
-    const steerEntry =
-      this.status === "working" && this.sendMode === "steer" && !attachmentsIn(val, this.attachments).length
-        ? this.addPendingSteer(terminal, val)
-        : null;
-    if (steerEntry) {
-      this.input.set_value("");
-      cx.notify();
-    }
+    const attachmentSend = attachmentsIn(val, this.attachments).length ? { text: val } : null;
+    const promote = this.status === "working" && this.sendMode === "steer" && !attachmentSend;
+    const force = this.status === "blocked";
+    // Keep the files referenced before clearing the draft and scheduling delivery.
+    if (attachmentSend) this._sendingTexts.add(attachmentSend);
+    this.input.set_value("");
+    const pending = this.addPendingMessage(terminal, val, cx, { withAttachments: Boolean(attachmentSend), follow: true });
+    cx.notify();
     cx.spawn(async (cx) => {
+      let delivered = false;
       try {
-        await this.sendTextToTerminal(val, { terminal, cx, force: this.status === "blocked" });
-        if (steerEntry) await this.steerSent(terminal, val, cx);
-        // Attaching takes seconds: keep anything typed meanwhile.
-        else if ((this.input.value() || "").trim() === val) this.input.set_value("");
-        this.pruneAttachments();
-        this.returnToLive(cx);
-        await this.update(cx);
+        await this.sendTextToTerminal(val, { terminal, cx, force, pending });
+        delivered = true;
+        if (pending) pending.row.provisional = "Awaiting terminal…";
+        if (promote) await this.steerSent(terminal, val, cx);
+        if (this.terminal === terminal) {
+          if (this.pinned && this._cliPageUps > 0) this.returnToLive(cx);
+          await this.update(cx);
+        }
       } catch (err) {
-        if (steerEntry) {
-          const list = this.pendingSteers.get(terminal);
-          const idx = list ? list.indexOf(steerEntry) : -1;
-          if (idx >= 0) list.splice(idx, 1);
-          if (!(this.input.value() || "").trim()) this.input.set_value(val);
+        if (!delivered) {
+          this.removePendingMessage(terminal, pending);
+          const current = this.input.value() || "";
+          this.input.set_value(current ? `${draft}\n${current}` : draft);
         }
         this.flashNotice(err, cx);
+      } finally {
+        if (attachmentSend) this._sendingTexts.delete(attachmentSend);
+        if (delivered) this.pruneAttachments();
+        cx.notify();
       }
-      cx.notify();
     });
   }
 
@@ -2061,7 +2145,7 @@ export default class AgentChat extends View {
   forgetConversation(terminal, cx) {
     this.historyCache.delete(terminal);
     this.rawHistoryCache.delete(terminal);
-    this.pendingSteers.delete(terminal);
+    this.pendingMessages.delete(terminal);
     if (this.terminal !== terminal) return;
     // A poll still reading the old conversation must drop its result.
     this._generation++;
@@ -2148,8 +2232,7 @@ export default class AgentChat extends View {
    * @param {any} cx
    */
   onFeedItemClick(key, cx) {
-    const block =
-      this.blocks.find((b) => b.key === key) || this.readingBlocks?.find((b) => b.key === key);
+    const block = this.findFeedBlock(key);
     if (!block) return;
     if (block.type === "user") {
       const lines = (block.text || "").split("\n");
@@ -2173,8 +2256,7 @@ export default class AgentChat extends View {
 
   /** Secondary click on a feed row: copy a message's text. */
   onRowCopy(key, cx) {
-    const block =
-      this.blocks.find((b) => b.key === key) || this.readingBlocks?.find((b) => b.key === key);
+    const block = this.findFeedBlock(key);
     const text =
       block?.type === "tool_group"
         ? block.tools.map((x) => [x.title, x.detail].filter(Boolean).join("\n")).join("\n\n")
@@ -2183,6 +2265,12 @@ export default class AgentChat extends View {
         : block?.text;
     if (!text) return;
     this.copy(text, block.ekey, cx);
+  }
+
+  /** Resolves actions on recorded, frozen or provisional feed rows. */
+  findFeedBlock(key) {
+    return this.blocks.find((b) => b.key === key) || this.readingBlocks?.find((b) => b.key === key) ||
+      this.currentPendingMessages().find(({ row }) => row.key === key)?.row;
   }
 
   copy(text, id, cx) {
@@ -2700,6 +2788,7 @@ export default class AgentChat extends View {
     if (block.type === "user") {
       const isLong = Boolean(block.isLong);
       const isExpanded = this.expanded.has(block.ekey);
+      const provisional = block.provisional;
       let displayText = block.text || "";
       if (isLong && !isExpanded) {
         displayText = block.preview;
@@ -2728,9 +2817,9 @@ export default class AgentChat extends View {
               .px(14)
               .py(10)
               .rounded(16)
-              .bg(withAlpha(t.accent, "2e"))
+              .bg(withAlpha(t.accent, provisional ? "12" : "2e"))
               .border_1()
-              .border_color(withAlpha(t.accent, "80"))
+              .border_color(withAlpha(t.accent, provisional ? "40" : "80"))
               .cursor_pointer()
               .child(
                 div()
@@ -2754,6 +2843,9 @@ export default class AgentChat extends View {
                     )
                 )
               )
+              .when(Boolean(provisional), (el) => el.child(
+                div().pt(3).text_size(11).text_color(t.dim).child(provisional)
+              ))
           )
           .when(copied, (el) => el.child(copiedNote()))
       );
@@ -3677,8 +3769,8 @@ export default class AgentChat extends View {
    * Scrolling up freezes the window and lazy-loads older batches as needed.
    */
   renderFeed(t, monoFont, cx) {
-    if (this.blocks.length === 0) return this.renderEmptyFeed(t);
     const { visible, start, maxScroll } = this.currentFeedLayout();
+    if (visible.length === 0) return this.renderEmptyFeed(t);
     const scrollY = this.pinned ? maxScroll : Math.max(0, Math.min(maxScroll, this.scrollY || 0));
     this.scrollY = scrollY;
     this.scrollFromBottom = Math.max(0, maxScroll - scrollY);
@@ -4755,9 +4847,7 @@ export default class AgentChat extends View {
     const working = this.status === "working";
 
     const approvalCard = this.renderPendingApprovalActions(t, cx);
-    const queued = this.currentQueue();
-    const pendingSteers = this.currentPendingSteers();
-    const pendingTotal = pendingSteers.length + queued.length;
+    const queued = this.currentQueue().filter(({ id }) => id !== this._activeQueuedMessageId);
     const isQueueMode = this.sendMode === "queue";
 
     const currentModelInfo = this.currentModelInfo();
@@ -4774,8 +4864,8 @@ export default class AgentChat extends View {
       .on_size_change((size, cx) => this.onComposerResize(size, cx))
       // Pending approvals card docked above composer
       .when(Boolean(approvalCard), (el) => el.child(approvalCard))
-      // Pending steer & queued messages strip docked above composer
-      .when(pendingTotal > 0, (el) =>
+      // Persistent queue controls docked above the composer
+      .when(queued.length > 0, (el) =>
         el.child(
           v_flex()
             .id("queued-messages-card")
@@ -4794,64 +4884,19 @@ export default class AgentChat extends View {
                 .text_size(11)
                 .font_semibold()
                 .text_color(t.dim)
-                .child(pendingSteers.length > 0 ? `Pending (${pendingTotal})` : `Queued (${queued.length})`)
+                .child(`Queued (${queued.length})`)
             )
             .children(
-              pendingSteers.map((entry, i) => {
-                const preview = entry.norm.length > 90 ? `${entry.norm.slice(0, 89)}…` : entry.norm;
-                return h_flex()
-                  .id(`steer-msg-${i}`)
-                  .w_full()
-                  .items_center()
-                  .justify_between()
-                  .gap(8)
-                  .px(8)
-                  .py(4)
-                  .rounded(6)
-                  .bg(t.background)
-                  .child(
-                    div()
-                      .flex_1()
-                      .min_w(0)
-                      .text_size(12)
-                      .text_color(t.foreground)
-                      .child(preview)
-                  )
-                  .child(
-                    h_flex()
-                      .flex_none()
-                      .items_center()
-                      .gap(6)
-                      .child(
-                        div()
-                          .px(6)
-                          .py(2)
-                          .rounded(4)
-                          .text_size(11)
-                          .font_medium()
-                          .text_color(t.accent)
-                          .child("Steering…")
-                      )
-                      .child(
-                        div()
-                          .id(`steer-remove-${i}`)
-                          .px(4)
-                          .cursor_pointer()
-                          .text_size(13)
-                          .text_color(t.dim)
-                          .hover((s) => s.text_color(t.ansi1 || "#ef4444"))
-                          .on_click((_e, cx) => this.removePendingSteer(i, cx))
-                          .child("×")
-                      )
-                  );
-              })
-            )
-            .children(
-              queued.map((msg, i) => {
-                const oneLine = msg.replace(/\s+/g, " ").trim();
+              queued.map((message) => {
+                const { id } = message;
+                const needsFiles = message.attachments.some((file) => !file.path);
+                const preparing = this._preparingQueuedMessages.has(id);
+                const status = message.sending ? "Check terminal" :
+                  preparing ? "Preparing files…" : needsFiles ? "Reattach files" : null;
+                const oneLine = message.text.replace(/\s+/g, " ").trim();
                 const preview = oneLine.length > 90 ? `${oneLine.slice(0, 89)}…` : oneLine;
                 return h_flex()
-                  .id(`queued-msg-${i}`)
+                  .id(`queued-msg-${id}`)
                   .w_full()
                   .items_center()
                   .justify_between()
@@ -4862,13 +4907,13 @@ export default class AgentChat extends View {
                   .bg(t.background)
                   .child(
                     div()
-                      .id(`queued-edit-${i}`)
+                      .id(`queued-edit-${id}`)
                       .flex_1()
                       .min_w(0)
-                      .cursor_pointer()
                       .rounded(4)
+                      .cursor_pointer()
                       .hover((s) => s.bg(t.hover))
-                      .on_click((_e, cx) => this.editQueued(i, cx))
+                      .on_click((_e, cx) => this.editQueued(id, cx))
                       .text_size(12)
                       .text_color(t.foreground)
                       .child(preview)
@@ -4878,9 +4923,17 @@ export default class AgentChat extends View {
                       .flex_none()
                       .items_center()
                       .gap(6)
-                      .child(
+                      .when(Boolean(status), (el) => el.child(
                         div()
-                          .id(`queued-steer-${i}`)
+                          .px(6)
+                          .text_size(11)
+                          .text_color(t.dim)
+                          .tooltip(message.sending ? "Check the terminal before editing or resending this message" : "Edit the message to replace any missing attachments")
+                          .child(status)
+                      ))
+                      .when(!message.sending && !needsFiles, (el) => el.child(
+                        div()
+                          .id(`queued-steer-${id}`)
                           .px(6)
                           .py(2)
                           .rounded(4)
@@ -4889,18 +4942,18 @@ export default class AgentChat extends View {
                           .font_medium()
                           .text_color(t.accent)
                           .hover((s) => s.bg(t.hover))
-                          .on_click((_e, cx) => this.sendQueuedNow(i, cx))
-                          .child("Steer")
-                      )
+                          .on_click((_e, cx) => this.dispatchQueued(id, cx, { steer: true }))
+                          .child(message.failed ? "Retry" : "Steer")
+                      ))
                       .child(
                         div()
-                          .id(`queued-remove-${i}`)
+                          .id(`queued-remove-${id}`)
                           .px(4)
                           .cursor_pointer()
                           .text_size(13)
                           .text_color(t.dim)
                           .hover((s) => s.text_color(t.ansi1 || "#ef4444"))
-                          .on_click((_e, cx) => this.removeQueued(i, cx))
+                          .on_click((_e, cx) => this.removeQueued(id, cx))
                           .child("×")
                       )
                   );
@@ -5232,6 +5285,7 @@ export default class AgentChat extends View {
   renderVerificationSample(t, monoFont, cx) {
     const samples = assignKeys([
       { type: "user", text: "test prompt" },
+      { type: "user", text: "test provisional prompt", provisional: "Sending…" },
       {
         type: "user",
         text: "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12",
