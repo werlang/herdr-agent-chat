@@ -27,12 +27,13 @@ Instead of keeping agent sessions confined to raw terminal buffers, `agent-chat`
 - **Antigravity quota errors**: A quota failure on the current terminal screen appears in the feed with the reset time. Approval buttons stay hidden while that failure is current, even if the reported status is still `blocked`.
 - **Antigravity orchestrator**: The composer and model picker show the selected orchestrator preset, such as `Orchestrator (Neon)`, while its planner and executor work.
 - **Two-Way Prompt Input & Stop Control**: A multi-line composer at the bottom delivers prompts via `hc send <terminal>` (Enter sends, Shift+Enter inserts a line break) and exposes a **Stop** button (`hc interrupt <terminal>`) while the agent is working.
+- **File Attachments**: Click **Attach** to pick files from your Mac. Remove any file from the draft with its × button. When you send, images attach to the prompt and other files are shared as paths the agent can read. You can also paste images from the clipboard.
 - **New & Resume**: Buttons at the top run the agent's own `/new` and `/resume` (Claude Code, Codex, OpenCode, Antigravity). Resume opens the agent's native session picker over the chat, and the feed then follows the session you chose. They are unavailable while the agent is working or waiting on a prompt, and a draft in the terminal is never sent.
 - **Real Model Picker**: Claude Code lists its models and effort levels; OpenCode's catalogue comes from its own server (`/api/model`), grouped by provider, and switching calls `POST /api/session/<id>/model` instead of asking you to switch to the terminal. Before the first prompt, it creates a session with the chosen model and reopens OpenCode on it in the same terminal. Codex lists models and reasoning levels from its app server. On Codex CLI 0.164.0 or newer, Agent Chat switches models with `/model <model> --reasoning=<level>` and changes effort alone with `/model --reasoning=<level>`. Older versions open the native `/model` menu. The model menu and the agent picker float above the composer, so opening them never shifts the conversation.
 
 ## Requirements
 
-- Herdr desktop app with `herdr-core` (`hc`).
+- Herdr desktop app 0.1.18 or later with `herdr-core` (`hc`).
 
 ## Usage
 
