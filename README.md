@@ -85,3 +85,7 @@ This repo is an app-mod repository. To publish to `herdr.dev/mods`:
    gh repo edit --add-topic herdr-mod
    ```
 4. Make the repository public.
+
+## License
+
+MIT © 2026 [Pablo Werlang](https://github.com/werlang). See [`LICENSE`](LICENSE).
