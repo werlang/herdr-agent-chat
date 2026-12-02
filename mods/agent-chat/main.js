@@ -448,6 +448,7 @@ export default class AgentChat extends View {
     this.inputFocused = false;
     this.pickerOpen = false;
     this.modelMenuOpen = false;
+    this.sessionMenuOpen = false;
     this.copiedKey = null;
     this.pinned = true;
     this.readingBlocks = null;
@@ -1575,7 +1576,7 @@ export default class AgentChat extends View {
     const height = Math.round(size.height);
     if (height === this._composerHeight) return;
     this._composerHeight = height;
-    if (this.pickerOpen || this.modelMenuOpen) cx.notify();
+    if (this.pickerOpen || this.modelMenuOpen || this.sessionMenuOpen) cx.notify();
   }
 
   /**
@@ -2026,6 +2027,7 @@ export default class AgentChat extends View {
     this.sessionSwitching.add(terminal);
     this.closeModelMenu();
     this.pickerOpen = false;
+    this.sessionMenuOpen = false;
     cx.notify();
     cx.spawn(async (cx) => {
       const info = async () => JSON.parse((await hcOrThrow(["get", terminal, "--json"])).stdout);
@@ -2082,36 +2084,42 @@ export default class AgentChat extends View {
     this.returnToLive(cx);
   }
 
-  /** Top bar with the harness's own New and Resume commands. */
-  renderSessionBar(t) {
+  /** Floating menu with the harness's own New and Resume commands. */
+  renderSessionMenu(t) {
     const commands = sessionCommands(agentApp(findAgent(this.terminal)));
+    if (!commands) return null;
     const enabled = !this.sessionCommandBlocker();
-    const button = (kind, label, icon) =>
+    const item = (kind, label, icon) =>
       h_flex()
         .id(`session-${kind}`)
+        .w_full()
         .items_center()
-        .gap(6)
-        .px(8)
-        .h(26)
-        .rounded(6)
+        .justify_between()
+        .gap(8)
+        .px(10)
+        .h(30)
+        .rounded(8)
         .opacity(enabled ? 1 : 0.5)
         .cursor_pointer()
         .hover((s) => s.bg(t.hover))
         .tooltip(`${label} session (${commands[kind]})`)
         .on_click((_e, cx) => this.runSession(kind, cx))
-        .child(svg(`mods/agent-chat/icons/${icon}.svg`).size(13).text_color(t.dim))
-        .child(div().text_size(12).text_color(t.foreground).child(label));
-    return h_flex()
-      .id("chat-session-bar")
-      .w_full()
-      .flex_none()
-      .h(34)
-      .px(12)
-      .gap(4)
-      .items_center()
-      .justify_end()
-      .child(button("new", "New", "plus"))
-      .child(button("resume", "Resume", "history"));
+        .child(
+          h_flex()
+            .items_center()
+            .gap(8)
+            .child(svg(`mods/agent-chat/icons/${icon}.svg`).size(13).text_color(t.dim))
+            .child(div().text_size(12.5).text_color(t.foreground).child(label))
+        )
+        .child(div().text_size(11).text_color(t.dim).child(commands[kind]));
+    return v_flex()
+      .id("chat-session-menu")
+      .w(200)
+      .p(6)
+      .gap(2)
+      .bg(t.raised || t.surface)
+      .child(item("new", "New", "plus"))
+      .child(item("resume", "Resume", "history"));
   }
 
   /** Stops / interrupts the running agent. */
@@ -4676,17 +4684,45 @@ export default class AgentChat extends View {
    * moves the feed: the drawer covers the bottom of the conversation instead.
    */
   renderDrawerOverlay(t, cx) {
-    if (!this.pickerOpen && !this.modelMenuOpen) return null;
+    if (!this.pickerOpen && !this.modelMenuOpen && !this.sessionMenuOpen) return null;
     const monoFont = settings().font_family ?? "JetBrains Mono";
     // Leave a margin of the feed visible; the menu scrolls its own list.
     const maxH = Math.max(
       180,
       Math.min(420, (this._feedHeight > 0 ? this._feedHeight : 420) - 12)
     );
+    const composerTop = (this._composerHeight > 0 ? this._composerHeight : 96) + 8;
+
+    if (this.sessionMenuOpen) {
+      const menu = this.renderSessionMenu(t);
+      if (!menu) return null;
+      return h_flex()
+        .id("chat-drawer-overlay")
+        .absolute()
+        .left(0)
+        .right(0)
+        .bottom(composerTop)
+        .px(16)
+        .justify_center()
+        .child(
+          h_flex()
+            .w_full()
+            .max_w(COLUMN)
+            .justify_start()
+            .child(
+              div()
+                .rounded(12)
+                .border_1()
+                .border_color(t.border)
+                .overflow_hidden()
+                .child(menu)
+            )
+        );
+    }
+
     const picker = this.pickerOpen
       ? this.renderAgentPicker(t, monoFont, cx, maxH)
       : this.renderModelMenu(t, cx, maxH);
-    const composerTop = (this._composerHeight > 0 ? this._composerHeight : 96) + 8;
 
     return h_flex()
       .id("chat-drawer-overlay")
@@ -4945,11 +4981,35 @@ export default class AgentChat extends View {
               .items_center()
               .justify_between()
               .pt(4)
-              // Left: Attach & Queue/Steer toggle
+              // Left: Session menu (...), Attach & Queue/Steer toggle
               .child(
                 h_flex()
                   .items_center()
                   .gap(8)
+                  .when(Boolean(sessionCommands(agentApp(findAgent(this.terminal)))), (el) =>
+                    el.child(
+                      h_flex()
+                        .id("composer-session-menu")
+                        .items_center()
+                        .justify_center()
+                        .px(8)
+                        .py(4)
+                        .rounded(6)
+                        .cursor_pointer()
+                        .when(this.sessionMenuOpen, (el) => el.bg(t.hover))
+                        .hover((s) => s.bg(t.hover))
+                        .tooltip("Session actions (New, Resume)")
+                        .on_click((_e, cx) => {
+                          this.sessionMenuOpen = !this.sessionMenuOpen;
+                          if (this.sessionMenuOpen) {
+                            this.pickerOpen = false;
+                            this.closeModelMenu();
+                          }
+                          cx.notify();
+                        })
+                        .child(svg("mods/agent-chat/icons/plus.svg").size(14).text_color(t.dim))
+                    )
+                  )
                   .child(
                     h_flex()
                       .id("composer-attach")
@@ -5017,6 +5077,7 @@ export default class AgentChat extends View {
                         } else {
                           this.modelMenuOpen = true;
                           this.pickerOpen = false;
+                          this.sessionMenuOpen = false;
                           this.refreshModels(cx);
                         }
                         cx.notify();
@@ -5120,6 +5181,7 @@ export default class AgentChat extends View {
                   .hover((s) => s.bg(t.hover))
                   .on_click((_e, cx) => {
                     this.pickerOpen = !this.pickerOpen;
+                    this.sessionMenuOpen = false;
                     this.closeModelMenu();
                     cx.notify();
                   })
@@ -5363,11 +5425,10 @@ export default class AgentChat extends View {
       .relative()
       .size_full()
       .bg(t.background)
-      .when(Boolean(sessionCommands(agentApp(findAgent(this.terminal)))), (el) => el.child(this.renderSessionBar(t)))
       .child(this.renderFeed(t, monoFont, cx))
       .child(this.renderComposer(t, cx))
       // Floating, in the root so it covers the feed instead of shrinking it.
-      .when(this.pickerOpen || this.modelMenuOpen, (el) =>
+      .when(this.pickerOpen || this.modelMenuOpen || this.sessionMenuOpen, (el) =>
         el.child(this.renderDrawerOverlay(t, cx))
       );
   }
