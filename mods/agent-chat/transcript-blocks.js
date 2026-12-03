@@ -959,6 +959,8 @@ const HARNESS_TAG_RE = new RegExp(
 export function stripHarnessXml(raw) {
   if (typeof raw !== "string") return "";
   let text = raw.replace(HARNESS_TAG_RE, "");
+  // Claude Code records long pastes inside `<pasted_content id="…">`; keep only what was pasted.
+  text = text.replace(/<\/?pasted_content\b[^>]*>/gi, "");
   const userReq = text.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i);
   if (userReq) text = userReq[1];
   return text.replace(/\n{3,}/g, "\n\n").trim();

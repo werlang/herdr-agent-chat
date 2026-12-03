@@ -122,6 +122,11 @@ test("claudeUserText and ClaudeTranscript filter harness messages and deduplicat
   assert.equal(claudeUserText("[Image: source: /tmp/a.png]"), null);
   assert.equal(claudeUserText("This session is being continued from a previous conversation"), null);
   assert.equal(claudeUserText("hi <system-reminder>secret</system-reminder>"), "hi");
+  // Long pastes are recorded inside <pasted_content>; the chat shows only the pasted text.
+  assert.equal(
+    claudeUserText('\n\n<pasted_content id="f5ed">\nline one\nline two\n</pasted_content id="f5ed">\n'),
+    "line one\nline two",
+  );
 
   const tr = new ClaudeTranscript("t1");
   tr.ingest({ type: "user", promptSource: "system", message: { content: "system prompt" } });
