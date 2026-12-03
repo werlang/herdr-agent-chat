@@ -2158,8 +2158,8 @@ export default class AgentChat extends View {
   /**
    * Reloads the chat view for the current terminal: drops the cached transcript
    * and screen history, reads the conversation again from the agent, and
-   * returns to the live tail. The agent's session, the draft and the queue are
-   * left untouched.
+   * returns to the live tail. Unacknowledged provisional sends are dropped; the
+   * agent's session, the draft and the queue are left untouched.
    * @param {any} cx
    */
   reloadChat(cx) {
@@ -2177,6 +2177,8 @@ export default class AgentChat extends View {
     this.transcriptCache.delete(terminal);
     this.historyCache.delete(terminal);
     this.rawHistoryCache.delete(terminal);
+    // Provisional "Sending…" rows the transcript never acknowledged are stale.
+    this.pendingMessages.delete(terminal);
     this.rawText = "";
     this._liveScreen = null;
     this._screenAt = 0;
