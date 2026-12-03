@@ -574,13 +574,15 @@ export default class AgentChat extends View {
 
     this.primeScreenModel(cx);
 
-    // `props.open` ("model" | "agent") starts with that picker open, so it can
-    // be looked at without a click.
+    // `props.open` ("model" | "agent" | "session") starts with that picker
+    // open, so it can be looked at without a click.
     if (p?.open === "model") {
       this.modelMenuOpen = true;
       this.refreshModels(cx);
     } else if (p?.open === "agent") {
       this.pickerOpen = true;
+    } else if (p?.open === "session") {
+      this.sessionMenuOpen = true;
     }
 
     this.updateGitBranch();
@@ -2153,6 +2155,62 @@ export default class AgentChat extends View {
     });
   }
 
+  /**
+   * Reloads the chat view for the current terminal: drops the cached transcript
+   * and screen history, reads the conversation again from the agent, and
+   * returns to the live tail. The agent's session, the draft and the queue are
+   * left untouched.
+   * @param {any} cx
+   */
+  reloadChat(cx) {
+    const terminal = this.terminal;
+    if (this.demo || !terminal) return;
+    this.sessionMenuOpen = false;
+    this.pickerOpen = false;
+    this.closeModelMenu();
+    // Reads already in flight belong to the old view; the new generation drops them.
+    this._generation++;
+    this._switchGen++;
+    this._updating = false;
+    // A fresh reader resolves the agent's current session from scratch.
+    this.transcript = null;
+    this.transcriptCache.delete(terminal);
+    this.historyCache.delete(terminal);
+    this.rawHistoryCache.delete(terminal);
+    this.rawText = "";
+    this._liveScreen = null;
+    this._screenAt = 0;
+    this._lastText = undefined;
+    this._signature = "";
+    this._blockKeys = "";
+    this._feedSource = null;
+    this._transcriptQuota = null;
+    this._cliLines = 0;
+    this._cliFetching = false;
+    this._cliExhausted = false;
+    this._cliPageUps = 0;
+    this._transcriptFetching = false;
+    this._readFor = null;
+    this._restoredScrollFor = terminal;
+    this._contentHeight = 0;
+    this._pendingPrepend = null;
+    this.expanded.clear();
+    this.setBlocks([]);
+    this.returnToLive(cx);
+    this.updateGitBranch();
+    this.primeScreenModel(cx);
+    this.refreshLater(cx);
+    const notice = "Chat reloaded";
+    this.notice = notice;
+    cx.timer.after(2000, (cx) => {
+      if (this.notice === notice) {
+        this.notice = null;
+        cx.notify();
+      }
+    });
+    cx.notify();
+  }
+
   /** Drops what the chat cached of the terminal's previous conversation. */
   forgetConversation(terminal, cx) {
     this.historyCache.delete(terminal);
@@ -2180,12 +2238,12 @@ export default class AgentChat extends View {
     this.returnToLive(cx);
   }
 
-  /** Floating menu with the harness's own New and Resume commands. */
+  /** Floating menu with the harness's own New and Resume commands, plus Reload. */
   renderSessionMenu(t) {
     const commands = sessionCommands(agentApp(findAgent(this.terminal)));
     if (!commands) return null;
     const enabled = !this.sessionCommandBlocker();
-    const item = (kind, label, icon) =>
+    const item = (kind, label, icon, note, tooltip, itemEnabled, onClick) =>
       h_flex()
         .id(`session-${kind}`)
         .w_full()
@@ -2195,11 +2253,11 @@ export default class AgentChat extends View {
         .px(10)
         .h(30)
         .rounded(8)
-        .opacity(enabled ? 1 : 0.5)
+        .opacity(itemEnabled ? 1 : 0.5)
         .cursor_pointer()
         .hover((s) => s.bg(t.hover))
-        .tooltip(`${label} session (${commands[kind]})`)
-        .on_click((_e, cx) => this.runSession(kind, cx))
+        .tooltip(tooltip)
+        .on_click((_e, cx) => onClick(cx))
         .child(
           h_flex()
             .items_center()
@@ -2207,15 +2265,17 @@ export default class AgentChat extends View {
             .child(svg(`mods/agent-chat/icons/${icon}.svg`).size(13).text_color(t.dim))
             .child(div().text_size(12.5).text_color(t.foreground).child(label))
         )
-        .child(div().text_size(11).text_color(t.dim).child(commands[kind]));
+        .when(Boolean(note), (el) => el.child(div().text_size(11).text_color(t.dim).child(note)));
     return v_flex()
       .id("chat-session-menu")
       .w(200)
       .p(6)
       .gap(2)
       .bg(t.raised || t.surface)
-      .child(item("new", "New", "plus"))
-      .child(item("resume", "Resume", "history"));
+      .child(item("new", "New", "plus", commands.new, `New session (${commands.new})`, enabled, (cx) => this.runSession("new", cx)))
+      .child(item("resume", "Resume", "history", commands.resume, `Resume session (${commands.resume})`, enabled, (cx) => this.runSession("resume", cx)))
+      .child(div().w_full().h(1).my(4).bg(withAlpha(t.border, "80")))
+      .child(item("reload", "Reload", "refresh", "", "Reload the chat view", true, (cx) => this.reloadChat(cx)));
   }
 
   /** Stops / interrupts the running agent. */
@@ -5063,7 +5123,7 @@ export default class AgentChat extends View {
                         .cursor_pointer()
                         .when(this.sessionMenuOpen, (el) => el.bg(t.hover))
                         .hover((s) => s.bg(t.hover))
-                        .tooltip("Session actions (New, Resume)")
+                        .tooltip("Session actions (New, Resume) and Reload")
                         .on_click((_e, cx) => {
                           this.sessionMenuOpen = !this.sessionMenuOpen;
                           if (this.sessionMenuOpen) {
