@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { acknowledgePendingMessages, newUserTurns, submittedPrompt } from "../mods/agent-chat/pending-message.js";
+import {
+  acknowledgePendingMessages,
+  draftStillInComposer,
+  ensureSubmitted,
+  newUserTurns,
+  submittedPrompt,
+} from "../mods/agent-chat/pending-message.js";
 
 const user = (text) => ({ type: "user", text });
 const sending = (text) => ({ expected: submittedPrompt(text) });
@@ -35,4 +41,71 @@ test("local wrappers and attachment summaries confirm the actual prompt, while f
   assert.deepEqual(acknowledgePendingMessages([fileAndImage], [
     user('Read "/tmp/Project Notes.pdf" and compare\n\n🖼 1 image'),
   ]), []);
+});
+
+test("draftStillInComposer detects unsubmitted long text or paste markers but ignores history", () => {
+  const longText = "Please inspect the whole payment pipeline and explain why retries stall after timeout.";
+  const rule = "─".repeat(40);
+  const stuckLiteral = [
+    "Previous assistant reply",
+    rule,
+    `> ${longText}`,
+    rule,
+  ].join("\n");
+  const stuckMarker = [
+    "Previous assistant reply",
+    rule,
+    "❯ [Pasted text #1 +12 lines]",
+    rule,
+  ].join("\n");
+  const submitted = [
+    `> ${longText}`,
+    "Working on it...",
+    rule,
+    "> ",
+    rule,
+  ].join("\n");
+
+  assert.equal(draftStillInComposer(stuckLiteral, longText), true);
+  assert.equal(draftStillInComposer(stuckMarker, longText), true);
+  assert.equal(draftStillInComposer(submitted, longText), false);
+});
+
+test("ensureSubmitted presses enter once when a long paste stays in the composer", async () => {
+  const rule = "─".repeat(40);
+  const longText = "Long message that needs a follow-up enter after bracketed paste finishes.";
+  const screens = [
+    [rule, `> ${longText}`, rule].join("\n"),
+    [longText, rule, "> ", rule].join("\n"),
+  ];
+  const pressed = [];
+  const retries = await ensureSubmitted({
+    text: longText,
+    read: async () => screens.shift() || "",
+    press: async (key) => pressed.push(key),
+    wait: async () => {},
+  });
+  assert.equal(retries, 1);
+  assert.deepEqual(pressed, ["enter"]);
+});
+
+test("ensureSubmitted does not press enter when a choice menu is open or turn is confirmed", async () => {
+  const rule = "─".repeat(40);
+  const stuck = [rule, "> [Pasted text #1 +10 lines]", rule].join("\n");
+  const pressed = [];
+  await ensureSubmitted({
+    text: "Long message",
+    read: async () => stuck,
+    press: async (key) => pressed.push(key),
+    wait: async () => {},
+    isChoice: () => true,
+  });
+  await ensureSubmitted({
+    text: "Long message",
+    read: async () => stuck,
+    press: async (key) => pressed.push(key),
+    wait: async () => {},
+    isPending: () => false,
+  });
+  assert.deepEqual(pressed, []);
 });

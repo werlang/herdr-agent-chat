@@ -56,3 +56,81 @@ export function acknowledgePendingMessages(entries, turns) {
   }
   return remaining;
 }
+
+const RULE_LINE = /^[─━]{20,}\s*$/;
+const PROMPT_LINE = /^[\s│┃]*[>❯›»]\s*(.*)$/;
+const PASTED_MARKER = /\[Pasted(?:\s+(?:text|Content))?\b/i;
+
+/** Extracts the visible text currently sitting inside the terminal's composer. */
+export function composerText(screen) {
+  const lines = String(screen || "").trimEnd().split("\n");
+  const rules = lines.flatMap((line, i) => (RULE_LINE.test(line) ? [i] : []));
+  if (rules.length >= 2) {
+    return lines
+      .slice(rules[rules.length - 2] + 1, rules[rules.length - 1])
+      .map((line) => line.replace(/^[\s│┃]*[>❯›»]?\s?|[\s│┃]+$/g, ""))
+      .join(" ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+  const tail = lines.filter((line) => line.trim()).slice(-12);
+  const promptLines = [];
+  for (const line of tail) {
+    const match = PROMPT_LINE.exec(line);
+    if (match) promptLines.push(match[1]);
+    else if (PASTED_MARKER.test(line)) promptLines.push(line);
+  }
+  return promptLines.join(" ").replace(/\s+/g, " ").trim();
+}
+
+/**
+ * True when a just-sent prompt (or its collapsed paste marker) is still
+ * sitting unsubmitted inside the terminal's composer.
+ */
+export function draftStillInComposer(screen, sentText) {
+  const composer = composerText(screen);
+  if (!composer) return false;
+  if (PASTED_MARKER.test(composer)) return true;
+  const norm = String(sentText || "").replace(/\s+/g, " ").trim();
+  if (!norm) return false;
+  if (composer.includes(norm)) return true;
+  if (norm.length >= 24) {
+    const head = norm.slice(0, 24);
+    const tail = norm.slice(-24);
+    if (composer.includes(head) || composer.includes(tail)) return true;
+  }
+  return false;
+}
+
+/**
+ * Presses Enter again if a long or multi-line paste was still being processed
+ * by the terminal TUI when `hc send`'s Enter arrived.
+ * @param {object} o
+ * @param {string} o.text
+ * @param {() => Promise<string|null>} o.read visible terminal screen
+ * @param {(key: string) => Promise<any>} o.press sends one key
+ * @param {(ms: number) => Promise<any>} o.wait
+ * @param {() => boolean} [o.isPending] false once the turn is recorded
+ * @param {() => boolean} [o.isChoice] true when a selection/approval menu is open
+ * @returns {Promise<number>} number of follow-up Enter presses sent
+ */
+export async function ensureSubmitted({
+  text,
+  read,
+  press,
+  wait,
+  isPending = () => true,
+  isChoice = () => false,
+}) {
+  let retries = 0;
+  await wait(350);
+  for (let i = 0; i < 2; i++) {
+    if (!isPending() || isChoice()) break;
+    const screen = await read();
+    if (!draftStillInComposer(screen, text)) break;
+    await press("enter");
+    retries++;
+    await wait(450);
+  }
+  return retries;
+}

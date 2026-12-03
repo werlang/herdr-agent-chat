@@ -75,7 +75,7 @@ import {
   CLIPBOARD_SCRIPT, attachmentMarker, attachmentsIn, deliverMessage, nextAttachmentNumber, removeAttachmentMarker,
 } from "./composer-attachments.js";
 import { restoreQueuedText, snapshotQueuedAttachments } from "./queued-message.js";
-import { acknowledgePendingMessages, newUserTurns, submittedPrompt } from "./pending-message.js";
+import { acknowledgePendingMessages, ensureSubmitted, newUserTurns, submittedPrompt } from "./pending-message.js";
 import { ClaudeTranscript } from "./claude-transcript.js";
 import { OpenCodeTranscript } from "./opencode-transcript.js";
 import { CodexTranscript } from "./codex-transcript.js";
@@ -1751,11 +1751,23 @@ export default class AgentChat extends View {
     const args = ["send", ...(force ? ["--force"] : []), "--", localAddr, text];
     if (!machine) {
       await hcOrThrow(["send", ...(force ? ["--force"] : []), "--", terminal, text]);
-      return;
+    } else {
+      const res = await exec("hc", args, { on: machine });
+      if (res.code !== 0) {
+        throw new Error((res.stderr || res.stdout || "").trim() || `hc ${args[0]} failed (${res.code})`);
+      }
     }
-    const res = await exec("hc", args, { on: machine });
-    if (res.code !== 0) {
-      throw new Error((res.stderr || res.stdout || "").trim() || `hc ${args[0]} failed (${res.code})`);
+    if (cx && (text.length >= 100 || text.includes("\n"))) {
+      try {
+        await ensureSubmitted({
+          text,
+          read: () => this.readLiveScreen(terminal),
+          press: (key) => hcOrThrow(["keys", terminal, key]),
+          wait: (ms) => new Promise((resolve) => cx.timer.after(ms, resolve)),
+          isPending: () => !pending || this.currentPendingMessages(terminal).includes(pending),
+          isChoice: () => this.terminal === terminal && Boolean(this.screenChoice()),
+        });
+      } catch (_e) {}
     }
   }
 
