@@ -544,8 +544,11 @@ export default class AgentChat extends View {
     // An image paste has no text for the input; it is kept here until sent.
     this.input.on("paste_other", (_e, cx) => this.pasteImage(cx));
     this.input.on("focus", (_e, cx) => {
+      // No mark-as-read dance here: focusing the terminal pane to mark it
+      // seen would blur this textarea and oscillate focus (focus → dance →
+      // blur → refocus → dance), so the composer could never be typed in.
+      // Only feed clicks mark the terminal read.
       this.inputFocused = true;
-      this.markTerminalRead(cx, { restoreInput: true });
       cx.notify();
     });
     this.input.on("blur", (_e, cx) => {
@@ -4020,6 +4023,7 @@ export default class AgentChat extends View {
 
     return v_flex()
       .id("chat-feed-container")
+      .on_mouse_down("left", (_e, cx) => this.markTerminalRead(cx))
       .flex_1()
       .min_h(0)
       .child(
@@ -4094,6 +4098,7 @@ export default class AgentChat extends View {
 
     return v_flex()
       .id("chat-empty-feed")
+      .on_mouse_down("left", (_e, cx) => this.markTerminalRead(cx))
       .flex_1()
       .min_h(0)
       .items_center()
@@ -5625,30 +5630,23 @@ export default class AgentChat extends View {
 
   /**
    * Marks the connected terminal as read in Herdr when it is in "done" state,
-   * then restores focus back to this chat pane (and composer if it was focused).
+   * then restores focus to the chat pane. Feed clicks invoke this only when
+   * both panes are known, so focusing a terminal cannot strand the user there.
    * @param {any} cx
-   * @param {{ restoreInput?: boolean }} [opts]
    */
-  markTerminalRead(cx, { restoreInput = false } = {}) {
-    if (!this.terminal || this.demoMode || this._markingRead) return;
-    const agent = agents().find((a) => a.address === this.terminal);
-    if (agent?.status !== "done" && this.status !== "done") return;
-
-    const wasInputFocused = restoreInput || this.inputFocused;
+  markTerminalRead(cx) {
     const myPane = this._paneId;
+    if (!this.terminal || !myPane || this.demoMode || this._markingRead) return;
+    const agent = agents().find((a) => a.address === this.terminal);
+    if (agent?.status !== "done") return;
+
     this._markingRead = true;
     try {
       run("pane.focus", { terminal: this.terminal });
-      if (myPane) {
-        run("pane.focus", { pane: myPane });
-      }
+      run("pane.focus", { pane: myPane });
       cx.timer(20, (tcx) => {
         this._markingRead = false;
-        if (wasInputFocused) {
-          this.input.focus();
-        } else {
-          this.handle.focus();
-        }
+        if (focused()?.pane === myPane && !this.inputFocused) this.handle.focus();
         tcx.notify();
       });
     } catch {
@@ -5707,7 +5705,6 @@ export default class AgentChat extends View {
       .id("agent-chat-view")
       .track_focus(this.handle)
       .key_context("AgentChat")
-      .on_mouse_down("left", (_e, cx) => this.markTerminalRead(cx))
       .on_action("agent-chat.page-up", (_e, cx) => this.pageScroll(1, cx))
       .on_action("agent-chat.page-down", (_e, cx) => this.pageScroll(-1, cx))
       .on_action("agent-chat.scroll-top", (_e, cx) => {
