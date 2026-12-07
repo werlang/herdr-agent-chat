@@ -4083,6 +4083,13 @@ export default class AgentChat extends View {
       if (!model) return { model: null, effort: null };
       return { model, effort: effortLabel(tr?.effort || seen?.effort) };
     }
+    if (app === "copilot") {
+      const tr = this.transcript instanceof CopilotTranscript && this.transcript.terminal === this.terminal
+        ? this.transcript
+        : null;
+      const seen = parseScreenModel(this.rawText, "copilot");
+      return { model: tr?.modelLabel || seen?.model || null, effort: effortLabel(tr?.effort || seen?.effort) };
+    }
     const seen = parseScreenModel(this.rawText, app || "");
     return { model: seen?.model || null, effort: effortLabel(seen?.effort) };
   }
@@ -4442,6 +4449,7 @@ export default class AgentChat extends View {
     const isOpenCode = app === "opencode";
     const isCodex = app === "codex";
     const isAntigravity = app === "antigravity" || app === "agy";
+    const isCopilot = app === "copilot";
 
     const currentModelInfo = this.currentModelInfo();
     const currentModelName = currentModelInfo.model;
@@ -4629,6 +4637,12 @@ export default class AgentChat extends View {
           this.modelsLoading ? "Discovering models from agy…" : "Run /model in terminal",
           false,
           (_e, cx) => this.chooseModel("/model", cx)
+        ),
+      ];
+    } else if (isCopilot) {
+      modelRows = [
+        row("model-open-native", "Open Copilot /model selector", `Run /model in ${agentName}`, false, (_e, cx) =>
+          this.chooseModel("/model", cx)
         ),
       ];
     } else {
