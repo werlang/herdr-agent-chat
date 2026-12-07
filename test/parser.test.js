@@ -376,3 +376,39 @@ assert.strictEqual(
   ].join("\n");
   assert.equal(parseScreenChoice(wrappedPrompt), null);
 }
+
+// Test: Copilot's startup boxes and composer chrome never reach the feed.
+// The screen fallback (used whenever no transcript owns the pane) must drop
+// the hero/promo boxes, the ╻▄▄/┃/╹▀▀ input box and the /help footer.
+{
+  const copilotScreen = [
+    "  Current   Sessions   Issues   Pull requests   Gists",
+    "",
+    "╭──────────────────────────────────────────────╮",
+    "│  ╭─╮╭─╮                             │  Getting started        │",
+    "│  █ ▘▝ █  Copilot v1.0.115 uses AI.  │  /init — Initialize …   │",
+    "├──────────────────────────────────────────────┤",
+    "│ Discover Copilot Fusion                      │",
+    "│ Get 30% off Copilot Fusion usage             │",
+    "╰──────────────────────────────────────────────╯",
+    "",
+    " ● Folder /Users/pablowerlang/workspaces/ifsul/zelador has been added to trusted folders.",
+    "",
+    " ● Model changed from GitHub Copilot • GPT-5.6 Luna (xhigh) to Copilot Fusion for this session",
+    "",
+    "~/workspaces/ifsul/zelador [⎇ main*]  Run on: This computer ctrl+e change environment",
+    "╻▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄",
+    "┃ /permissions",
+    "╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀",
+    " Interactive · Assisted Permissions · /help show help    Copilot Fusion",
+  ].join("\n");
+  const copilotBlocks = parseConversation(copilotScreen);
+  const feedText = copilotBlocks.map((b) => b.text || b.title || "").join("\n");
+  assert.ok(!feedText.includes("Discover Copilot Fusion"), feedText);
+  assert.ok(!feedText.includes("Getting started"), feedText);
+  assert.ok(!/[╭╰╮╯├┤│╻╹]/.test(feedText), feedText);
+  assert.ok(!feedText.includes("▄▄"), feedText);
+  assert.ok(!feedText.includes("/help show help"), feedText);
+  assert.ok(!feedText.includes("ctrl+e change environment"), feedText);
+  assert.ok(feedText.includes("trusted folders"), feedText);
+}

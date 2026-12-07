@@ -230,7 +230,9 @@ function stripStartupBanners(lines) {
       /[▄▀█▌▐▛▜▙▟▝▘▗▖]/.test(line) ||
       /Antigravity CLI/i.test(line) ||
       /Welcome to Claude Code/i.test(line) ||
-      /^[╭╰│]/.test(line)
+      // Copilot's full-width hero/promo boxes and its tab header line.
+      /^Current\s+Sessions\s+Issues\s+Pull requests\s+Gists\b/.test(line) ||
+      /^[╭╰╮╯├┤│┌┐└┘]/.test(line)
     ) {
       inBanner = true;
       startIndex = i + 1;
@@ -292,6 +294,13 @@ function stripBottomChrome(lines) {
       /^⚠\s*\d+\s+warnings?\s*·/i.test(line) ||
       /←\s*for agents/i.test(line) ||
       /^›\s*Ask Codex to do anything/i.test(line) ||
+      // Copilot's composer: ╻▄▄ / ┃ draft / ╹▀▀ box edges, the
+      // "Interactive · … · /help show help … <model>" footer, and the
+      // "Run on: This computer ctrl+e change environment" status line.
+      /^[╻╹][▄▀_]+$/.test(line) ||
+      /^┃(?:\s+\/\S.*)?$/.test(line) ||
+      /·\s*\/help show help\b/.test(line) ||
+      /ctrl\+e change environment/i.test(line) ||
       /^[A-Za-z0-9._-]+\s+(?:low|medium|high|xhigh|max|ultra)\s+·\s+~?\//i.test(line)
     ) {
       endIndex--;
@@ -396,6 +405,13 @@ export function parseConversation(rawText) {
 
     // Skip horizontal divider lines between turns
     if (/^[─━\-_=]{4,}$/.test(trimmed)) {
+      pushCurrent();
+      continue;
+    }
+
+    // Skip Copilot's input-box edge rows (╻▄▄▄ / ╹▀▀▀) wherever they land;
+    // rendered as text they read as thick bars across the feed.
+    if (/^[╻╹][▄▀_]+$/.test(trimmed) || /^[▄▀█▔]{4,}$/.test(trimmed)) {
       pushCurrent();
       continue;
     }
