@@ -1792,7 +1792,9 @@ export default class AgentChat extends View {
 
   /**
    * Sends text to the given terminal, running `hc send` on the target machine
-   * when remote so `hc` does not wrap the message in `<hc from="…/ppid:…">`.
+   * when remote so `hc` does not wrap the message in `<hc from="…/ppid:…">`,
+   * and stripping `HC_TERMINAL_ID` locally so it does not tag the send with
+   * this pane's terminal either.
    */
   async sendTextToTerminal(text, {
     force = false,
@@ -1820,7 +1822,14 @@ export default class AgentChat extends View {
     const localAddr = terminalLocalAddress(terminal);
     const args = ["send", ...(force ? ["--force"] : []), "--", localAddr, text];
     if (!machine) {
-      await hcOrThrow(["send", ...(force ? ["--force"] : []), "--", terminal, text]);
+      // Strip HC_TERMINAL_ID so `hc` does not tag a panel send as an
+      // inter-agent message from this pane's terminal (`<hc from="tX">`):
+      // the typed text then arrives plain or with the local ppid tag, and
+      // the sticky pill/feed do not credit it to another terminal.
+      const res = await exec("env", ["-u", "HC_TERMINAL_ID", "hc", ...args]);
+      if (res.code !== 0) {
+        throw new Error((res.stderr || res.stdout || "").trim() || `hc send failed (${res.code})`);
+      }
     } else {
       const res = await exec("hc", args, { on: machine });
       if (res.code !== 0) {
