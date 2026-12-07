@@ -42,11 +42,35 @@ export function newUserTurns(previous, current) {
   return turns.slice(anchor + 1);
 }
 
-/** Each newly recorded prompt acknowledges at most one pending send. */
-export function acknowledgePendingMessages(entries, turns) {
+/**
+ * The terminal identity a wrapped sender names, stripped of any machine
+ * prefix or label suffix: `rpi5/t1ckr worker` and `t1ckr` are the same sender.
+ * @param {unknown} sender raw `from` value (or an own terminal address)
+ * @returns {string} bare terminal address, empty when there is none
+ */
+function senderIdentity(sender) {
+  const first = String(sender || "").trim().split(/\s+/)[0] || "";
+  return first.slice(first.lastIndexOf("/") + 1);
+}
+
+/**
+ * Each newly recorded prompt acknowledges at most one pending send. A turn
+ * wrapped by `hc send` only counts when its sender is missing (local `ppid:`
+ * tag), a plain user turn, or one of `ownSenders` — the identities this panel
+ * sends under (its target and host terminals), since `hc` tags a panel send
+ * with that pane's terminal instead of the local `ppid:` fallback. A genuine
+ * message from another terminal never confirms a send it did not make.
+ * @param {Array<{expected: object|null}>} entries pending sends
+ * @param {Array<object>} turns newly recorded user turns
+ * @param {Array<string>} [ownSenders] terminal addresses this panel sends as
+ * @returns {Array<object>} entries still awaiting their terminal turn
+ */
+export function acknowledgePendingMessages(entries, turns, ownSenders = []) {
+  const own = new Set((ownSenders || []).map(senderIdentity).filter(Boolean));
   const remaining = [...entries];
   for (const turn of turns) {
-    if (turn.from || unwrapHc(turn.text)?.from) continue;
+    const sender = senderIdentity(turn.from ?? unwrapHc(turn.text)?.from);
+    if (sender && !own.has(sender)) continue;
     const actual = submittedPrompt(turn.text);
     const index = remaining.findIndex(({ expected }) => expected && expected.media === actual.media && (
       expected.body === actual.body ||

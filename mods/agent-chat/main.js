@@ -1973,7 +1973,11 @@ export default class AgentChat extends View {
   reconcilePendingMessages(blocks) {
     const entries = this.currentPendingMessages();
     if (!entries.length) return false;
-    const remaining = acknowledgePendingMessages(entries, newUserTurns(this.blocks, blocks));
+    // `hc send` may tag this panel's own sends with the pane's terminal (the
+    // target, or the host it was split from) instead of a local ppid tag, so
+    // those identities confirm a pending send; other terminals do not.
+    const ownSenders = [this.terminal, this.hostTerminal];
+    const remaining = acknowledgePendingMessages(entries, newUserTurns(this.blocks, blocks), ownSenders);
     if (remaining.length === entries.length) return false;
     for (const entry of entries) {
       if (!remaining.includes(entry)) this.expanded.delete(entry.row.ekey);

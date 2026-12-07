@@ -29,6 +29,22 @@ test("loading older history does not confirm a pending send", () => {
   assert.deepEqual(newUserTurns(old, [old[1], user("A newer turn")]), [user("A newer turn")]);
 });
 
+test("a turn wrapped with this panel's own terminal identity confirms the pending send", () => {
+  const pending = sending("mas nao foi implementado o split?");
+  const wrapped = user('<hc from="t1ckr">mas nao foi implementado o split?</hc>');
+  assert.deepEqual(acknowledgePendingMessages([pending], [wrapped], ["t1ckr"]), []);
+  assert.deepEqual(acknowledgePendingMessages([pending], [wrapped], ["t-other"]), [pending]);
+  assert.deepEqual(acknowledgePendingMessages([pending], [
+    user('<hc from="rpi5/t1ckr">mas nao foi implementado o split?</hc>'),
+  ], ["t1ckr"]), []);
+  assert.deepEqual(acknowledgePendingMessages([pending], [
+    user('<hc from="t1ckr worker">mas nao foi implementado o split?</hc>'),
+  ], ["rpi5/t1ckr"]), []);
+  assert.deepEqual(acknowledgePendingMessages([pending], [
+    { type: "user", from: "t1ckr", text: "mas nao foi implementado o split?" },
+  ], ["t1ckr"]), []);
+});
+
 test("local wrappers and attachment summaries confirm the actual prompt, while foreign messages do not", () => {
   const fileAndImage = sending('Read "/tmp/Project Notes.pdf" and compare [Image #1]');
   const imageOnly = sending("[Image #1]");
