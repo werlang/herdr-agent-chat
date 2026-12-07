@@ -1773,7 +1773,9 @@ export default class AgentChat extends View {
 
   /** Transfers the draft's files to the agent's machine and submits the message. */
   async sendAttachmentsToTerminal(text, terminal, cx, attachments, onSubmit) {
-    if (this.status === "blocked" && terminal === this.terminal) throw new Error("Answer the agent's prompt before sending attachments");
+    if (findAgent(terminal)?.status === "blocked" || (this.status === "blocked" && terminal === this.terminal)) {
+      throw new Error("Answer the agent's prompt before sending attachments");
+    }
     const send = { text };
     if (attachments === this.attachments) this._sendingTexts.add(send);
     try {
@@ -1809,12 +1811,23 @@ export default class AgentChat extends View {
    * this pane's terminal either.
    */
   async sendTextToTerminal(text, {
-    force = false,
+    reply = false,
     terminal = this.terminal,
     cx = null,
     attachments = this.attachments,
     pending = null,
   } = {}) {
+    let force = reply && terminal === this.terminal && this.status === "blocked";
+    if (reply && !force && findAgent(terminal)?.status === "blocked") {
+      // The badge can show done while hc still requires --force for a prose
+      // reply. Read again before bypassing hc's guard in case a dialog opened.
+      const screen = await this.readLiveScreen(terminal);
+      const hasPendingQuestion = terminal === this.terminal && Boolean(this.pendingQuestion());
+      if (resolveReportedStatus("blocked", screen, hasPendingQuestion) !== "done") {
+        throw new Error("Answer the agent's prompt before sending a message");
+      }
+      force = true;
+    }
     if (this.openCodeAttaching.has(terminal)) throw new Error("OpenCode is switching model, try again in a moment");
     if (this.sessionSwitching.has(terminal)) throw new Error("Finish the session change in the terminal first");
     // A plain message must not land inside one still being typed.
@@ -2048,7 +2061,6 @@ export default class AgentChat extends View {
     const { text } = message;
     const attachments = new Map(message.attachments.map((file) => [file.number, file]));
     const promote = steer && this.status === "working" && !attachments.size;
-    const force = steer && this.status === "blocked";
     const pending = this.addPendingMessage(terminal, text, cx, { withAttachments: attachments.size > 0, follow: steer });
     cx.notify();
     cx.spawn(async (cx) => {
@@ -2060,7 +2072,7 @@ export default class AgentChat extends View {
           this.removePendingMessage(terminal, pending);
           return;
         }
-        await this.sendTextToTerminal(text, { terminal, cx, attachments, force, pending });
+        await this.sendTextToTerminal(text, { terminal, cx, attachments, reply: steer, pending });
         this.replaceQueuedMessage(key, id, []);
         if (pending) pending.row.provisional = "Awaiting terminal…";
         if (promote) await this.steerSent(terminal, text, cx);
@@ -2099,7 +2111,6 @@ export default class AgentChat extends View {
     const terminal = this.terminal;
     const attachmentSend = attachmentsIn(val, this.attachments).length ? { text: val } : null;
     const promote = this.status === "working" && this.sendMode === "steer" && !attachmentSend;
-    const force = this.status === "blocked";
     // Keep the files referenced before clearing the draft and scheduling delivery.
     if (attachmentSend) this._sendingTexts.add(attachmentSend);
     this.input.set_value("");
@@ -2108,7 +2119,7 @@ export default class AgentChat extends View {
     cx.spawn(async (cx) => {
       let delivered = false;
       try {
-        await this.sendTextToTerminal(val, { terminal, cx, force, pending });
+        await this.sendTextToTerminal(val, { terminal, cx, reply: true, pending });
         delivered = true;
         if (pending) pending.row.provisional = "Awaiting terminal…";
         if (promote) await this.steerSent(terminal, val, cx);
