@@ -88,6 +88,35 @@ export function screenAwaitsChoice(text) {
 }
 
 /**
+ * Whether the bottom of the screen is an idle composer: a bare prompt marker
+ * (`>`, `❯ Try "…"`, `› Ask Codex to do anything`) among the last lines, with
+ * only inert chrome (rules, shortcut hints) below it.
+ * @param {string} text terminal screen text
+ * @returns {boolean}
+ */
+function screenShowsIdleComposer(text) {
+  const tail = tailLines(text, 120, true)
+    .map((line) => trimBorders(line, "│┃|"))
+    .filter(Boolean)
+    .slice(-6);
+  for (let i = tail.length - 1; i >= 0; i--) {
+    const line = tail[i];
+    if (isIdleComposer(line)) return true;
+    const rule = /^[─━╌┄╭╰╮╯-]{4,}$/.test(line);
+    const shortcutHint = /^(?:\? for shortcuts\b|← for agents\b|tab agents · ctrl\+p commands$)/i.test(line);
+    const claudeMode = /^[⏵›]+\s+[^·]+ mode on\b/i.test(line);
+    const codexModel = /^(?:GPT|Codex)\S* .* · (?:~\/|\/)/i.test(line);
+    if (!(rule || shortcutHint || claudeMode || codexModel)) return false;
+  }
+  return false;
+}
+
+/** Recognizes an empty prompt or its stock placeholder. */
+function isIdleComposer(line) {
+  return /^\s*[>❯›»](?:\s+(?:Try\s+".*"|Ask Codex to do anything))?\s*$/.test(line);
+}
+
+/**
  * Reads the selection menu at the bottom of the screen: a highlighted option
  * (`❯ No, exit`) with sibling options at the same indent, numbered or not.
  * Claude's folder-trust prompt has unnumbered options whose default is
@@ -109,8 +138,6 @@ export function parseScreenChoice(text, { requireConfirmation = false } = {}) {
   });
   const indentOf = (line) => line.search(/\S/);
   const isRule = (line) => /^\s*[─━╌┄\-╭╰╮╯]{8,}\s*$/.test(line);
-  const isIdleComposer = (line) =>
-    /^\s*[>❯›](?:\s+(?:Try\s+".*"|Ask Codex to do anything))?\s*$/.test(line);
   const isConnector = (line) => /^\s*[└⎿├]/.test(line);
   const marker = /^(\s*)[❯›▶>]\s+(\S.*)$/;
   for (let i = lines.length - 1; i >= Math.max(0, lines.length - 40); i--) {
@@ -171,6 +198,23 @@ export function parseScreenChoice(text, { requireConfirmation = false } = {}) {
     return { title: head[0] || "", body: head.slice(1, 5), options, selected, confirmed, start: offset + dialogStart };
   }
   return null;
+}
+
+/**
+ * Resolves a reported `blocked` status against the live screen. Herdr also
+ * reports `blocked` when an agent simply ends its turn with a question in
+ * prose at an idle composer (Antigravity keeps a stale "Approve plan" note
+ * there), but nothing on screen is asking for a key press in that case, so
+ * the turn is done. A visible selection menu, a key-press prompt, or a
+ * pending question tool in the transcript keeps the status blocked.
+ * @param {string} status reported agent status
+ * @param {string} text live terminal screen text
+ * @param {boolean} [hasPendingQuestion] transcript holds an unanswered question tool
+ * @returns {string} the status to show
+ */
+export function resolveReportedStatus(status, text, hasPendingQuestion = false) {
+  if (status !== "blocked" || hasPendingQuestion) return status;
+  return screenShowsIdleComposer(text) ? "done" : status;
 }
 
 export function terminalQuotaFailure(text) {

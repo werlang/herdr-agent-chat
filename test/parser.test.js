@@ -1,5 +1,5 @@
 import assert from "node:assert";
-import { parseConversation, stripAnsi, terminalQuotaFailure, screenAwaitsChoice, parseScreenChoice } from "../mods/agent-chat/parser.js";
+import { parseConversation, stripAnsi, terminalQuotaFailure, screenAwaitsChoice, parseScreenChoice, resolveReportedStatus } from "../mods/agent-chat/parser.js";
 
 // Test 1: stripAnsi
 const ansiText = "\x1b[32mHello\x1b[0m \x1b[1mWorld\x1b[0m\r\n";
@@ -233,6 +233,22 @@ assert.strictEqual(
   assert.equal(screenAwaitsChoice(claudeDialog), true);
   assert.equal(screenAwaitsChoice("Overwrite file? (y/n)"), true);
   assert.equal(screenAwaitsChoice("› 1. Yes, proceed\n  2. No"), true);
+
+  // resolveReportedStatus: a reported `blocked` at an idle composer, with no
+  // dialog and no pending question, is a finished turn — nothing is asking
+  // for a key press. Real dialogs and transcript questions stay blocked.
+  assert.equal(resolveReportedStatus("blocked", proseQuestion), "done");
+  assert.equal(resolveReportedStatus("blocked", proseQuestion, true), "blocked");
+  assert.equal(resolveReportedStatus("blocked", claudeDialog), "blocked");
+  assert.equal(resolveReportedStatus("blocked", "Overwrite file? (y/n)"), "blocked");
+  assert.equal(resolveReportedStatus("blocked", ""), "blocked");
+  assert.equal(resolveReportedStatus("working", proseQuestion), "working");
+  assert.equal(resolveReportedStatus("blocked", "❯ Try \"fix the tests\"\n⏵⏵ auto mode on"), "done");
+  assert.equal(resolveReportedStatus("blocked", "› Ask Codex to do anything\ntab agents · ctrl+p commands"), "done");
+  assert.equal(resolveReportedStatus("blocked", `1. Approve the plan\n2. Reject the plan\n${proseQuestion}`), "done");
+  assert.equal(resolveReportedStatus("blocked", proseQuestion.replace("1 artifact · /artifact to review", "Approve plan")), "done");
+  assert.equal(resolveReportedStatus("blocked", ">\nPress Enter to continue or Escape to cancel"), "blocked");
+  assert.equal(resolveReportedStatus("blocked", `${proseQuestion}\nOverwrite file? (y/n)`), "blocked");
 }
 
 // parseScreenChoice: Claude's folder-trust prompt has unnumbered options and

@@ -41,6 +41,7 @@ import {
   terminalQuotaFailure,
   screenAwaitsChoice,
   parseScreenChoice,
+  resolveReportedStatus,
   spliceHistory,
   toolGroupSummaryKind,
   summarizeToolGroup,
@@ -887,11 +888,15 @@ export default class AgentChat extends View {
       if (screen !== null) this.recordLiveScreen(screen, cx);
       const liveAgent = findAgent(this.terminal);
       const reportedStatus = data.why || liveAgent?.status || "idle";
-      const newStatus = this._liveScreen?.choice?.confirmed
-        ? "blocked"
-        : reportedStatus === "blocked" && terminalQuotaFailure(data.text)
-        ? "error"
-        : reportedStatus;
+      const newStatus = resolveReportedStatus(
+        this._liveScreen?.choice?.confirmed
+          ? "blocked"
+          : reportedStatus === "blocked" && terminalQuotaFailure(data.text)
+          ? "error"
+          : reportedStatus,
+        screen,
+        Boolean(this.pendingQuestion())
+      );
       if (this._lastText === data.text && this.status === newStatus) return;
       if (gen !== this._generation) return;
       this._lastText = data.text;
@@ -996,9 +1001,13 @@ export default class AgentChat extends View {
     const quota = (isAntigravity || isCodex) && reportedStatus !== "working"
       ? terminalQuotaFailure(screenText)
       : null;
-    const nextStatus = this._liveScreen?.choice?.confirmed
-      ? "blocked"
-      : quota && reportedStatus === "blocked" ? "error" : reportedStatus;
+    const nextStatus = resolveReportedStatus(
+      this._liveScreen?.choice?.confirmed
+        ? "blocked"
+        : quota && reportedStatus === "blocked" ? "error" : reportedStatus,
+      screenText,
+      Boolean(this.pendingQuestion(result?.blocks))
+    );
     if (!result) {
       // A temporarily busy store still owns the feed. The terminal's status remains live.
       if (nextStatus !== this.status) {
@@ -2659,14 +2668,18 @@ export default class AgentChat extends View {
   /**
    * Returns the active multiple-choice question when the agent is blocked on a
    * `question` / `ask_question` / `AskUserQuestion` tool call, or null.
+   * @param {Array<object>} [blocks] blocks to search (defaults to the feed)
    */
-  pendingQuestion() {
-    for (let i = this.blocks.length - 1; i >= 0; i--) {
-      const b = this.blocks[i];
+  pendingQuestion(blocks = this.blocks) {
+    for (let i = blocks.length - 1; i >= 0; i--) {
+      const b = blocks[i];
       const tools = b.type === "tool_group" ? b.tools || [] : b.type === "tool" ? [b] : [];
       for (let j = tools.length - 1; j >= 0; j--) {
         const tool = tools[j];
         if (!tool || !/^(?:question|ask_question|askuserquestion|request_user_input)$/i.test(tool.name || "")) continue;
+        // Readers can mark a question done while the agent is blocked. A result
+        // or error distinguishes a completed question from one waiting for input.
+        if (tool.status === "error" || tool.status === "failed" || (tool.status === "done" && tool.detail?.trim())) continue;
         const qs = tool.input?.questions;
         if (!Array.isArray(qs) || qs.length === 0) continue;
         const q = qs[0];
