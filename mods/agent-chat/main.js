@@ -55,6 +55,8 @@ import {
   groupAntigravityModels,
   parseAntigravityModel,
   computeFeedLayout,
+  stickyUserForViewport,
+  stickyUserLabel,
   parseClaudeModelsResponse,
   parseCodexModelsResponse,
   parseAntigravityModelsOutput,
@@ -92,6 +94,9 @@ const COLUMN = 760;
 /** Turns kept in the initial batch, and added per lazy-load batch. */
 const FEED_WINDOW = 8;
 const FEED_PAGE = 8;
+
+/** Clearance kept above a prompt jumped to from the sticky header, so the pill never covers its bubble. */
+const STICKY_USER_MARGIN = 44;
 
 /** Show the model search input when more than this many models are available. */
 const MODEL_SEARCH_THRESHOLD = 6;
@@ -1303,6 +1308,28 @@ export default class AgentChat extends View {
   }
 
   /**
+   * Scrolls the prompt named by the sticky header into view, just below the
+   * pill. Freezes the reading window first so the next poll does not snap
+   * back to the live tail. A provisional (still sending) prompt only exists
+   * at the tail, so clicking its sticky header just stays live.
+   * @param {{ block: object, offset: number }} sticky governing prompt from stickyUserForViewport
+   * @param {any} cx
+   */
+  scrollToStickyUser(sticky, cx) {
+    if (!sticky || !Number.isFinite(sticky.offset)) return;
+    if (sticky.block?.provisional && this.pinned && !this.readingBlocks) {
+      this.returnToLive(cx, { restoreTerminal: false });
+      return;
+    }
+    if (!this.readingBlocks) this.startReading(cx);
+    const { maxScroll } = this.currentFeedLayout();
+    this.scrollY = Math.max(0, Math.min(maxScroll, Math.max(0, sticky.offset - STICKY_USER_MARGIN)));
+    this.scrollFromBottom = Math.max(0, maxScroll - this.scrollY);
+    this.saveScrollState();
+    cx.notify();
+  }
+
+  /**
    * Queries the underlying CLI harness for older scrollback lines using native
    * `pageup` keys + expanded `hc read --lines`, then prepends newly discovered blocks.
    * @param {any} cx
@@ -1446,7 +1473,7 @@ export default class AgentChat extends View {
     const est = computeFeedLayout(visible, this.expanded, vh, hasLoadEarlier, colW);
     const totalHeight = this._contentHeight > 0 ? this._contentHeight : est.totalHeight;
     const maxScroll = Math.max(0, totalHeight - vh);
-    return { visible, start, totalHeight, maxScroll };
+    return { visible, start, totalHeight, maxScroll, rowOffsets: est.rowOffsets };
   }
 
   /**
@@ -3840,12 +3867,56 @@ export default class AgentChat extends View {
   }
 
   /**
+   * The sticky prompt glimpse pinned to the top of the feed: the last user
+   * message the reader has reached, i.e. the prompt being answered at this
+   * scroll point. Clicking it scrolls that message into view. It floats over
+   * the feed (like the scroll-to-end pill) so it never shifts the reading
+   * window; `top` keeps it clear of the load-earlier pill at the very top.
+   * @param {{ block: object, offset: number }} sticky governing prompt from stickyUserForViewport
+   * @param {string} label one-line prompt text for the pill
+   * @param {any} t theme
+   * @param {any} cx
+   * @param {number} top px offset from the feed top
+   */
+  renderStickyUserPill(sticky, label, t, cx, top) {
+    const tip = label.length > 240 ? `${label.slice(0, 240)}…` : label;
+    return h_flex()
+      .absolute()
+      .top(top)
+      .left(0)
+      .right(0)
+      .px(24)
+      .justify_center()
+      .child(
+        h_flex()
+          .id("chat-sticky-user")
+          .max_w(COLUMN)
+          .items_center()
+          .gap(6)
+          .px(12)
+          .py(6)
+          .rounded_full()
+          .bg(t.raised)
+          .border_1()
+          .border_color(withAlpha(t.accent, "80"))
+          .cursor_pointer()
+          .hover((s) => s.bg(t.hover))
+          .tooltip(tip)
+          .on_click((_e, cx) => this.scrollToStickyUser(sticky, cx))
+          .child(
+            svg("mods/agent-chat/icons/corner-up-right.svg").size(12).flex_none().text_color(t.accent)
+          )
+          .child(div().min_w(0).truncate().text_size(12.5).text_color(t.foreground).child(label))
+      );
+  }
+
+  /**
    * The scrolling feed. Rows are laid out top-to-bottom in a deterministic
    * viewport anchored by `scrollFromBottom` (`0` = pinned to live tail).
    * Scrolling up freezes the window and lazy-loads older batches as needed.
    */
   renderFeed(t, monoFont, cx) {
-    const { visible, start, maxScroll } = this.currentFeedLayout();
+    const { visible, start, maxScroll, rowOffsets } = this.currentFeedLayout();
     if (visible.length === 0) return this.renderEmptyFeed(t);
     const scrollY = this.pinned ? maxScroll : Math.max(0, Math.min(maxScroll, this.scrollY || 0));
     this.scrollY = scrollY;
@@ -3857,9 +3928,19 @@ export default class AgentChat extends View {
     const onlyNotices = this.blocks.every((block) => block.type === "notice");
     const canFetchCli =
       !this.transcript?.path && !this.transcript?.sessionId && !this._cliExhausted && !this.demo && !onlyNotices;
+    const hasEarlierRow = start > 0 || canFetchTranscript || canFetchCli;
     if (start > 0) children.push(this.renderLoadEarlier(t, cx, "memory"));
     else if (canFetchTranscript) children.push(this.renderLoadEarlier(t, cx, "transcript"));
     else if (canFetchCli) children.push(this.renderLoadEarlier(t, cx, "cli"));
+
+    // Sticky prompt glimpse: the last user message reached at this scroll
+    // point. At the very top it rides below the load-earlier pill (44px row)
+    // instead of covering it, then settles at the top edge as that row
+    // scrolls away.
+    const vh = this._feedHeight > 0 ? this._feedHeight : 600;
+    const sticky = stickyUserForViewport(visible, rowOffsets, scrollY, vh);
+    const stickyLabel = sticky ? stickyUserLabel(sticky.block) : "";
+    const stickyTop = hasEarlierRow ? Math.max(8, 48 - scrollY) : 8;
     children.push(div().w_full().h(12));
     for (let i = 0; i < visible.length; i++) {
       children.push(this.feedRow(visible[i], t, monoFont));
@@ -3890,6 +3971,9 @@ export default class AgentChat extends View {
               .children(children)
           )
           .when(!this.pinned && this.scrollFromBottom > 12, (el) => el.child(this.renderScrollPill(t, cx)))
+          .when(sticky && stickyLabel, (el) =>
+            el.child(this.renderStickyUserPill(sticky, stickyLabel, t, cx, stickyTop))
+          )
       )
       .when(this.status === "working", (el) => el.child(this.renderWorkingBar(t)));
   }

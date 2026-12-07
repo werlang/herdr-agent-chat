@@ -1352,6 +1352,47 @@ export function computeFeedLayout(
 }
 
 /**
+ * Finds the user prompt the sticky feed header should show for a scroll
+ * position: the last user block at or above the viewport's bottom edge — the
+ * newest prompt the reader has reached. At the live tail that is the latest
+ * prompt (the one the agent is answering); scrolling up past it, so it leaves
+ * through the bottom edge, falls back to the previous prompt, and so on.
+ * @param {Array<object>} blocks visible feed blocks, oldest first
+ * @param {Array<number>} rowOffsets estimated top offset of each block (see computeFeedLayout)
+ * @param {number} scrollY current feed scroll offset in px from the content top
+ * @param {number} viewportHeight viewport height in px
+ * @returns {{ block: object, index: number, offset: number } | null} the governing prompt, or null above the first one
+ */
+export function stickyUserForViewport(blocks = [], rowOffsets = [], scrollY = 0, viewportHeight = 600) {
+  const vh = Math.max(100, Number(viewportHeight) || 600);
+  const bottom = (Number(scrollY) || 0) + vh;
+  let found = null;
+  for (let i = 0; i < blocks.length; i++) {
+    const block = blocks[i];
+    if (!block || block.type !== "user") continue;
+    const offset = Number(rowOffsets?.[i]);
+    if (!Number.isFinite(offset) || offset > bottom) continue;
+    found = { block, index: i, offset };
+  }
+  return found;
+}
+
+/**
+ * One-line glimpse of a user prompt for the sticky feed header: whitespace
+ * collapsed, the preview used for long messages, and the sender named for
+ * inter-agent prompts.
+ * @param {object} block a user block
+ * @returns {string} the collapsed prompt text (empty when the block has none)
+ */
+export function stickyUserLabel(block) {
+  if (!block) return "";
+  const raw = block.isLong ? (block.preview ?? block.text ?? "") : (block.text ?? "");
+  const text = String(raw).replace(/\s+/g, " ").trim();
+  if (!text) return "";
+  return block.from ? `from ${block.from}: ${text}` : text;
+}
+
+/**
  * Parses `claude -p --input-format stream-json --output-format stream-json`
  * initialize control_response stdout into discovered model entries.
  * @param {string} stdout
