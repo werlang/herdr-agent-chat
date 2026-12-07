@@ -1,6 +1,6 @@
 # Herdr Agent Chat
 
-A native **Chat UI** inside Herdr for CLI coding agents (Claude Code, Antigravity, OpenCode, Codex, Aider, and more), inspired by control planes like T3 Code.
+A native **Chat UI** inside Herdr for CLI coding agents (Claude Code, Antigravity, OpenCode, Codex, Copilot, Aider, and more), inspired by control planes like T3 Code.
 
 Instead of keeping agent sessions confined to raw terminal buffers, `agent-chat` renders the conversation as a structured, visual feed inside any Herdr pane or tab, with live status indicators, tool execution cards, quick-approval buttons, and a chat input bar that sends prompts directly back into the running agent.
 

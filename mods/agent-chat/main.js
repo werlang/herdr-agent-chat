@@ -84,6 +84,7 @@ import { resolveOpenCodeModel } from "./opencode-data.js";
 import { attachOpenCodeSession, openCodeModelRef } from "./opencode-attach.js";
 import { runSessionCommand, sessionCommands } from "./session-commands.js";
 import { AntigravityTranscript } from "./antigravity-transcript.js";
+import { CopilotTranscript } from "./copilot-transcript.js";
 
 /** Width of the reading column, in px. */
 const COLUMN = 760;
@@ -930,6 +931,7 @@ export default class AgentChat extends View {
       codex: CodexTranscript,
       antigravity: AntigravityTranscript,
       agy: AntigravityTranscript,
+      copilot: CopilotTranscript,
     }[agentApp(live)];
     if (!Reader) return false;
     if (!(this.transcript instanceof Reader) || this.transcript.terminal !== this.terminal) {

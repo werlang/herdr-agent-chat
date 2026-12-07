@@ -1085,6 +1085,24 @@ export function parseScreenModel(text, app = "") {
     return parseClaude();
   }
 
+  if (normalizedApp === "copilot") {
+    // The model name is the last wide-gap-separated segment of the footer:
+    // "… · /help show help … Copilot Fusion", or the newer
+    // "… · / commands · ? help · tab next tab … MAI Code 2 Flash".
+    const footLines = clean
+      .split("\n")
+      .filter((line) => line.trim() !== "")
+      .slice(-20)
+      .reverse();
+    for (const raw of footLines) {
+      const line = raw.replace(/[│┃▏▕█▌▐|]/g, " ").trim();
+      if (!/\/help show help\b/.test(line) && !/\/\s*commands\b/.test(line)) continue;
+      const tail = line.split(/\s{2,}/).pop()?.trim();
+      if (tail && tail !== line) return { model: tail, effort: null };
+    }
+    return null;
+  }
+
   // The tail of a terminal screen is mostly blank when the TUI has little
   // content (a fresh agent), so blanks must not consume the window: the model
   // footer sits at the end of the real content, not of the screen buffer.
