@@ -55,6 +55,7 @@ import {
   groupAntigravityModels,
   parseAntigravityModel,
   computeFeedLayout,
+  rescaleRowOffsets,
   stickyUserForViewport,
   stickyUserLabel,
   parseClaudeModelsResponse,
@@ -95,8 +96,16 @@ const COLUMN = 760;
 const FEED_WINDOW = 8;
 const FEED_PAGE = 8;
 
-/** Clearance kept above a prompt jumped to from the sticky header, so the pill never covers its bubble. */
+/** Clearance kept above a prompt jumped to from the sticky pill, so the pill never covers its bubble. */
 const STICKY_USER_MARGIN = 44;
+
+/** Rendered height of the sticky pill; with its top offset it forms the edge a prompt balloon must pass to take over the pill. */
+const STICKY_PILL_HEIGHT = 32;
+
+/** Earlier batches auto-loaded on first read just to fill one screen. */
+const INITIAL_EARLIER_LOADS = 6;
+/** Earlier batches auto-loaded on first read while no user prompt is loaded yet (a giant single turn can run to hundreds of transcript rows). */
+const INITIAL_USERLESS_LOADS = 40;
 
 /** Show the model search input when more than this many models are available. */
 const MODEL_SEARCH_THRESHOLD = 6;
@@ -997,7 +1006,11 @@ export default class AgentChat extends View {
     }
 
     // If the initial tail does not yet fill approximately one screen of
-    // meaningful conversation, pull earlier batches automatically.
+    // meaningful conversation, pull earlier batches automatically. While no
+    // user prompt is loaded at all, keep pulling well past that screen-fill
+    // budget: a single giant turn (hundreds of transcript rows of tool calls
+    // and commentary) puts its prompt far behind the tail, and without it the
+    // sticky pill has no last message to glimpse.
     const first = this._signature === "";
     const vh = this._feedHeight > 0 ? this._feedHeight : 600;
     const colW = Math.min(COLUMN, this._feedWidth > 0 ? this._feedWidth : COLUMN);
@@ -1008,7 +1021,9 @@ export default class AgentChat extends View {
       needsInitialEarlierLoad(result.blocks, vh, colW)
     ) {
       let loads = 0;
-      while (loads < 6 && this.transcript.hasEarlier && needsInitialEarlierLoad(result.blocks, vh, colW)) {
+      while (loads < INITIAL_USERLESS_LOADS && this.transcript.hasEarlier && needsInitialEarlierLoad(result.blocks, vh, colW)) {
+        const hasUser = result.blocks.some((b) => b?.type === "user" && stickyUserLabel(b));
+        if (hasUser && loads >= INITIAL_EARLIER_LOADS) break;
         const earlier = await this.transcript.loadEarlier();
         if (gen !== undefined && gen !== this._generation) return true;
         loads++;
@@ -1308,22 +1323,40 @@ export default class AgentChat extends View {
   }
 
   /**
-   * Scrolls the prompt named by the sticky header into view, just below the
+   * Scrolls the prompt named by the sticky pill into view, just below the
    * pill. Freezes the reading window first so the next poll does not snap
    * back to the live tail. A provisional (still sending) prompt only exists
-   * at the tail, so clicking its sticky header just stays live.
-   * @param {{ block: object, offset: number }} sticky governing prompt from stickyUserForViewport
+   * at the tail, so clicking its sticky pill just stays live. A prompt from
+   * before the rendered window (`beforeWindow`) is not in the frozen rows:
+   * the window is first expanded up to it, then scrolled to its new offset.
+   * @param {{ block: object, offset: number | null, beforeWindow?: true }} sticky governing prompt from stickyUserForViewport
    * @param {any} cx
    */
   scrollToStickyUser(sticky, cx) {
-    if (!sticky || !Number.isFinite(sticky.offset)) return;
+    if (!sticky?.block) return;
     if (sticky.block?.provisional && this.pinned && !this.readingBlocks) {
       this.returnToLive(cx, { restoreTerminal: false });
       return;
     }
     if (!this.readingBlocks) this.startReading(cx);
-    const { maxScroll } = this.currentFeedLayout();
-    this.scrollY = Math.max(0, Math.min(maxScroll, Math.max(0, sticky.offset - STICKY_USER_MARGIN)));
+    if (!this.readingBlocks) return;
+    const sameBlock = (b) =>
+      (sticky.block.key && b.key === sticky.block.key) ||
+      (sticky.block.ekey && b.ekey === sticky.block.ekey && b.type === "user" && b.text === sticky.block.text);
+    let index = this.readingBlocks.findIndex(sameBlock);
+    if (index < 0) {
+      const sourceIndex = this.blocks.findIndex(sameBlock);
+      if (sourceIndex >= 0 && sourceIndex < this.readingStart) {
+        this._pendingPrepend = null;
+        this.readingBlocks = cloneBlocks(this.blocks.slice(sourceIndex, this.readingStart)).concat(this.readingBlocks);
+        this.readingStart = sourceIndex;
+        index = 0;
+      }
+    }
+    const { maxScroll, rowOffsets } = this.currentFeedLayout();
+    const offset = index >= 0 ? Number(rowOffsets?.[index]) : Number(sticky.offset);
+    if (!Number.isFinite(offset)) return;
+    this.scrollY = Math.max(0, Math.min(maxScroll, Math.max(0, offset - STICKY_USER_MARGIN)));
     this.scrollFromBottom = Math.max(0, maxScroll - this.scrollY);
     this.saveScrollState();
     cx.notify();
@@ -1473,7 +1506,13 @@ export default class AgentChat extends View {
     const est = computeFeedLayout(visible, this.expanded, vh, hasLoadEarlier, colW);
     const totalHeight = this._contentHeight > 0 ? this._contentHeight : est.totalHeight;
     const maxScroll = Math.max(0, totalHeight - vh);
-    return { visible, start, totalHeight, maxScroll, rowOffsets: est.rowOffsets };
+    // Scroll positions are real pixels (measured content height); the
+    // estimated offsets are not. Rescaling them to the measured height
+    // keeps the sticky pill switching as a prompt actually enters the
+    // viewport instead of after the estimate drift.
+    const rowOffsets =
+      this._contentHeight > 0 ? rescaleRowOffsets(est.rowOffsets, est.contentHeight, this._contentHeight) : est.rowOffsets;
+    return { visible, start, totalHeight, maxScroll, rowOffsets };
   }
 
   /**
@@ -3867,12 +3906,15 @@ export default class AgentChat extends View {
   }
 
   /**
-   * The sticky prompt glimpse pinned to the top of the feed: the last user
+   * The sticky prompt pill pinned to the top of the feed: the last user
    * message the reader has reached, i.e. the prompt being answered at this
    * scroll point. Clicking it scrolls that message into view. It floats over
    * the feed (like the scroll-to-end pill) so it never shifts the reading
    * window; `top` keeps it clear of the load-earlier pill at the very top.
-   * @param {{ block: object, offset: number }} sticky governing prompt from stickyUserForViewport
+   * The pill hugs the left edge of the feed column (same measure and padding
+   * as the rows) instead of centering itself over the text, so its left edge
+   * stays anchored to the reading column as the prompt changes.
+   * @param {{ block: object, offset: number | null, beforeWindow?: true }} sticky governing prompt from stickyUserForViewport
    * @param {string} label one-line prompt text for the pill
    * @param {any} t theme
    * @param {any} cx
@@ -3885,28 +3927,33 @@ export default class AgentChat extends View {
       .top(top)
       .left(0)
       .right(0)
-      .px(24)
       .justify_center()
       .child(
         h_flex()
-          .id("chat-sticky-user")
+          .w_full()
           .max_w(COLUMN)
-          .items_center()
-          .gap(6)
-          .px(12)
-          .py(6)
-          .rounded_full()
-          .bg(t.raised)
-          .border_1()
-          .border_color(withAlpha(t.accent, "80"))
-          .cursor_pointer()
-          .hover((s) => s.bg(t.hover))
-          .tooltip(tip)
-          .on_click((_e, cx) => this.scrollToStickyUser(sticky, cx))
+          .px(24)
           .child(
-            svg("mods/agent-chat/icons/corner-up-right.svg").size(12).flex_none().text_color(t.accent)
+            h_flex()
+              .id("chat-sticky-user")
+              .max_w_full()
+              .items_center()
+              .gap(6)
+              .px(12)
+              .py(6)
+              .rounded_full()
+              .bg(t.raised)
+              .border_1()
+              .border_color(withAlpha(t.accent, "80"))
+              .cursor_pointer()
+              .hover((s) => s.bg(t.hover))
+              .tooltip(tip)
+              .on_click((_e, cx) => this.scrollToStickyUser(sticky, cx))
+              .child(
+                svg("mods/agent-chat/icons/corner-up-right.svg").size(12).flex_none().text_color(t.accent)
+              )
+              .child(div().min_w(0).truncate().text_size(12.5).text_color(t.foreground).child(label))
           )
-          .child(div().min_w(0).truncate().text_size(12.5).text_color(t.foreground).child(label))
       );
   }
 
@@ -3933,14 +3980,25 @@ export default class AgentChat extends View {
     else if (canFetchTranscript) children.push(this.renderLoadEarlier(t, cx, "transcript"));
     else if (canFetchCli) children.push(this.renderLoadEarlier(t, cx, "cli"));
 
-    // Sticky prompt glimpse: the last user message reached at this scroll
+    // Sticky prompt pill: the last user message reached at this scroll
     // point. At the very top it rides below the load-earlier pill (44px row)
     // instead of covering it, then settles at the top edge as that row
-    // scrolls away.
-    const vh = this._feedHeight > 0 ? this._feedHeight : 600;
-    const sticky = stickyUserForViewport(visible, rowOffsets, scrollY, vh);
-    const stickyLabel = sticky ? stickyUserLabel(sticky.block) : "";
+    // scrolls away. A long turn can fill the bounded window with no user
+    // block (its prompt sits before `start`), so only then look at the
+    // blocks before the window — slicing them on every render of a long
+    // session would be waste. (The prompt itself is loaded by the initial
+    // transcript fetch in updateFromTranscript, which keeps paging earlier
+    // while no user block is loaded.)
     const stickyTop = hasEarlierRow ? Math.max(8, 48 - scrollY) : 8;
+    // The pill switches only when a prompt balloon passes under it: the
+    // governing prompt is the last one whose top is above the pill's bottom
+    // edge (scrollY + stickyTop + pill height), not merely in the viewport.
+    const stickyInset = stickyTop + STICKY_PILL_HEIGHT;
+    let sticky = stickyUserForViewport(visible, rowOffsets, scrollY, stickyInset);
+    if (!sticky && start > 0) {
+      sticky = stickyUserForViewport(visible, rowOffsets, scrollY, stickyInset, this.blocks.slice(0, start));
+    }
+    const stickyLabel = sticky ? stickyUserLabel(sticky.block) : "";
     children.push(div().w_full().h(12));
     for (let i = 0; i < visible.length; i++) {
       children.push(this.feedRow(visible[i], t, monoFont));

@@ -1329,7 +1329,7 @@ export function estimateBlockHeight(block, expandedSet, columnWidth = 760) {
  * @param {number} [viewportHeight]
  * @param {boolean} [hasEarlier]
  * @param {number} [columnWidth]
- * @returns {{ totalHeight: number, maxScroll: number, rowOffsets: number[] }}
+ * @returns {{ totalHeight: number, contentHeight: number, maxScroll: number, rowOffsets: number[] }} `contentHeight` is the unclamped estimated height (`totalHeight` floors at the viewport height)
  */
 export function computeFeedLayout(
   blocks = [],
@@ -1348,33 +1348,73 @@ export function computeFeedLayout(
   y += 24;
   const totalHeight = Math.max(vh, y);
   const maxScroll = Math.max(0, totalHeight - vh);
-  return { totalHeight, maxScroll, rowOffsets };
+  return { totalHeight, contentHeight: y, maxScroll, rowOffsets };
 }
 
 /**
- * Finds the user prompt the sticky feed header should show for a scroll
- * position: the last user block at or above the viewport's bottom edge — the
- * newest prompt the reader has reached. At the live tail that is the latest
- * prompt (the one the agent is answering); scrolling up past it, so it leaves
- * through the bottom edge, falls back to the previous prompt, and so on.
- * @param {Array<object>} blocks visible feed blocks, oldest first
- * @param {Array<number>} rowOffsets estimated top offset of each block (see computeFeedLayout)
- * @param {number} scrollY current feed scroll offset in px from the content top
- * @param {number} viewportHeight viewport height in px
- * @returns {{ block: object, index: number, offset: number } | null} the governing prompt, or null above the first one
+ * Rescales estimated row offsets to a measured content height. Scroll
+ * positions are real pixels, but the offsets above are estimates; comparing
+ * the two directly makes a prompt appear to pass the sticky pill late (or
+ * early) by however much the estimates drifted. Scaling by
+ * measured/estimated removes the systematic part of that drift, so the pill
+ * switches as the prompt actually passes it.
+ * @param {Array<number>} rowOffsets estimated top offset of each block
+ * @param {number} estimatedHeight estimated total content height those offsets were computed against
+ * @param {number} measuredHeight real rendered content height, or 0 when not measured yet
+ * @returns {Array<number>} offsets in measured pixels (the input array when there is nothing to rescale to)
  */
-export function stickyUserForViewport(blocks = [], rowOffsets = [], scrollY = 0, viewportHeight = 600) {
-  const vh = Math.max(100, Number(viewportHeight) || 600);
-  const bottom = (Number(scrollY) || 0) + vh;
+export function rescaleRowOffsets(rowOffsets = [], estimatedHeight = 0, measuredHeight = 0) {
+  const estimated = Number(estimatedHeight);
+  const measured = Number(measuredHeight);
+  if (!Number.isFinite(estimated) || !Number.isFinite(measured) || estimated <= 0 || measured <= 0 || estimated === measured) {
+    return rowOffsets;
+  }
+  const factor = measured / estimated;
+  return rowOffsets.map((offset) => offset * factor);
+}
+
+/**
+ * Finds the user prompt the sticky pill should show for a scroll position:
+ * the last user block whose top has passed under the pill at the top of the
+ * viewport (offset at or above `scrollY + topInset`, the pill's bottom edge
+ * in content coordinates). A prompt that has merely entered the viewport at
+ * the bottom does not govern yet — the pill keeps showing the prompt being
+ * answered in the reply on screen until the new balloon scrolls up and
+ * passes the pill, and scrolling back up past it switches back the same way.
+ *
+ * The feed only renders a bounded window of blocks, and a long turn (its
+ * prompt, one worked section, then many assistant texts) can fill that
+ * window with no user block at all. `beforeWindowBlocks` — every block older
+ * than the window, oldest first — covers that case: when no in-window prompt
+ * has passed the pill, the newest prompt before the window governs, because
+ * the texts on screen are its reply. It is returned with `offset: null` and
+ * `beforeWindow: true` (its window offset is unknown until the window is
+ * expanded to include it), and `index` then refers to `beforeWindowBlocks`.
+ * Prompt blocks with no readable text never govern.
+ * @param {Array<object>} blocks visible feed blocks, oldest first
+ * @param {Array<number>} rowOffsets top offset of each block in scroll coordinates (see computeFeedLayout, rescaled to the measured height)
+ * @param {number} scrollY current feed scroll offset in px from the content top
+ * @param {number} [topInset] px from the viewport top to the pill's bottom edge
+ * @param {Array<object>} [beforeWindowBlocks] blocks older than the visible window, oldest first
+ * @returns {{ block: object, index: number, offset: number | null, beforeWindow?: true } | null} the governing prompt, or null above the first one
+ */
+export function stickyUserForViewport(blocks = [], rowOffsets = [], scrollY = 0, topInset = 40, beforeWindowBlocks = []) {
+  const edge = (Number(scrollY) || 0) + Math.max(0, Number(topInset) || 0);
   let found = null;
   for (let i = 0; i < blocks.length; i++) {
     const block = blocks[i];
-    if (!block || block.type !== "user") continue;
+    if (!block || block.type !== "user" || !stickyUserLabel(block)) continue;
     const offset = Number(rowOffsets?.[i]);
-    if (!Number.isFinite(offset) || offset > bottom) continue;
+    if (!Number.isFinite(offset) || offset > edge) continue;
     found = { block, index: i, offset };
   }
-  return found;
+  if (found) return found;
+  for (let i = (beforeWindowBlocks?.length || 0) - 1; i >= 0; i--) {
+    const block = beforeWindowBlocks[i];
+    if (!block || block.type !== "user" || !stickyUserLabel(block)) continue;
+    return { block, index: i, offset: null, beforeWindow: true };
+  }
+  return null;
 }
 
 /**
