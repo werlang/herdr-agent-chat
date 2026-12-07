@@ -185,10 +185,10 @@ function antigravityQuotaFailure(lines) {
   if (!tail.includes(">") || !tail.every((line) => /^(?:>|[─━]{4,}|\? for shortcuts(?:\s.*)?)$/.test(line))) {
     return null;
   }
-  const start = lines.slice(0, errorId).findLastIndex((line) => /^\s*⚠\s+Individual quota reached\b/i.test(line));
+  const start = lines.slice(0, errorId).findLastIndex((line) => /^\s*⚠\s+(?:Individual|Third-party) quota reached\b/i.test(line));
   if (start < 0) return null;
   const message = lines.slice(start, errorId).map((line) => line.trim()).join(" ");
-  const match = message.match(/^⚠\s+(Individual quota reached\.[^⚠>]*\bResets in [\dhms]+\.)$/i);
+  const match = message.match(/^⚠\s+((?:Individual|Third-party) quota reached\.[^⚠>]*\bResets in [\dhms]+\.)$/i);
   return match ? { start, text: match[1] } : null;
 }
 
