@@ -3978,7 +3978,8 @@ export default class AgentChat extends View {
    * window; `top` keeps it clear of the load-earlier pill at the very top.
    * The pill hugs the left edge of the feed column (same measure and padding
    * as the rows) instead of centering itself over the text, so its left edge
-   * stays anchored to the reading column as the prompt changes.
+   * stays anchored to the reading column as the prompt changes. Its fill
+   * stays opaque over feed content, with hover feedback on the border.
    * @param {{ block: object, offset: number | null, beforeWindow?: true }} sticky governing prompt from stickyUserForViewport
    * @param {string} label one-line prompt text for the pill
    * @param {any} t theme
@@ -4011,7 +4012,7 @@ export default class AgentChat extends View {
               .border_1()
               .border_color(withAlpha(t.accent, "80"))
               .cursor_pointer()
-              .hover((s) => s.bg(t.hover))
+              .hover((s) => s.border_color(t.accent))
               .tooltip(tip)
               .on_click((_e, cx) => this.scrollToStickyUser(sticky, cx))
               .child(
