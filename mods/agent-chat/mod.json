@@ -1,6 +1,6 @@
 {
   "name": "agent-chat",
-  "version": "0.1.17",
+  "version": "0.1.19",
   "title": "Agent Chat",
   "description": "Native chat UI for CLI coding agents, beside or instead of their terminal",
   "place": "none",
