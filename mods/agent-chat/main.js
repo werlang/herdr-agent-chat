@@ -28,6 +28,7 @@ import {
   knownAgents,
   pickFiles,
   placement,
+  layout,
   window,
   fonts,
   checking,
@@ -71,7 +72,7 @@ import {
   parseScreenModel,
   needsInitialEarlierLoad,
 } from "./transcript-blocks.js";
-import { resolvePaneVisibility } from "./pane-visibility.js";
+import { isLayoutBlockShown, resolvePaneVisibility } from "./pane-visibility.js";
 import { demoBlocks } from "./demo-blocks.js";
 import { pickBodyFont } from "./body-font.js";
 import { promoteQueuedMessage } from "./steer.js";
@@ -460,6 +461,7 @@ export default class AgentChat extends View {
     this.hostTerminal = p?.terminal || null;
     this.followFocused = !p?.terminal;
     this._paneId = p?.pane || null;
+    this.layoutBlock = p?.layoutBlock || null;
     this.gitBranch = "";
     this.blocks = [];
     this.activeDetail = "";
@@ -811,12 +813,14 @@ export default class AgentChat extends View {
    * @returns {boolean}
    */
   isShown() {
+    const windowActive = window()?.active ?? false;
+    if (this.layoutBlock) return windowActive && isLayoutBlockShown(layout(), this.layoutBlock);
     const { shown, paneId } = resolvePaneVisibility({
       paneId: this._paneId,
       hostTerminal: this.hostTerminal,
       panes: panes(),
       focused: focused(),
-      windowActive: window()?.active ?? false,
+      windowActive,
       overlay: Boolean(props()?.overlay),
       floating: placement() !== null,
     });

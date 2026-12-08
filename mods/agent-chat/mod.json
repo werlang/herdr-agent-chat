@@ -4,5 +4,6 @@
   "title": "Agent Chat",
   "description": "Native chat UI for CLI coding agents, beside or instead of their terminal",
   "place": "none",
+  "layoutBlock": true,
   "focusable": true
 }

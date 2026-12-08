@@ -58,3 +58,14 @@ export function resolvePaneVisibility({
   const zoomed = all.find((p) => p.tab === focused.tab && p.zoomed);
   return { shown: !zoomed || zoomed.pane === pane.pane, paneId: pane.pane };
 }
+
+/** Whether a chrome block is reached through the layout's visible stack children. */
+export function isLayoutBlockShown(node, id) {
+  if (!node || node.hidden) return false;
+  if (node.id === id) return true;
+  const children = node.children ?? [];
+  if (node.type !== "stack") return children.some((child) => isLayoutBlockShown(child, id));
+  const selected = children.find((child) => child.id === node.active && !child.hidden)
+    ?? children.find((child) => !child.hidden);
+  return isLayoutBlockShown(selected, id);
+}
