@@ -1374,44 +1374,38 @@ export function rescaleRowOffsets(rowOffsets = [], estimatedHeight = 0, measured
 }
 
 /**
- * Finds the user prompt the sticky pill should show for a scroll position:
- * the last user block whose top has passed under the pill at the top of the
- * viewport (offset at or above `scrollY + topInset`, the pill's bottom edge
- * in content coordinates). A prompt that has merely entered the viewport at
- * the bottom does not govern yet — the pill keeps showing the prompt being
- * answered in the reply on screen until the new balloon scrolls up and
- * passes the pill, and scrolling back up past it switches back the same way.
- *
- * The feed only renders a bounded window of blocks, and a long turn (its
- * prompt, one worked section, then many assistant texts) can fill that
- * window with no user block at all. `beforeWindowBlocks` — every block older
- * than the window, oldest first — covers that case: when no in-window prompt
- * has passed the pill, the newest prompt before the window governs, because
- * the texts on screen are its reply. It is returned with `offset: null` and
- * `beforeWindow: true` (its window offset is unknown until the window is
- * expanded to include it), and `index` then refers to `beforeWindowBlocks`.
- * Prompt blocks with no readable text never govern.
- * @param {Array<object>} blocks visible feed blocks, oldest first
- * @param {Array<number>} rowOffsets top offset of each block in scroll coordinates (see computeFeedLayout, rescaled to the measured height)
- * @param {number} scrollY current feed scroll offset in px from the content top
- * @param {number} [topInset] px from the viewport top to the pill's bottom edge
- * @param {Array<object>} [beforeWindowBlocks] blocks older than the visible window, oldest first
- * @returns {{ block: object, index: number, offset: number | null, beforeWindow?: true } | null} the governing prompt, or null above the first one
+ * Shows the latest prompt above the viewport when there are no user rows in
+ * view. A partial row at either edge counts as visible. Prompts that precede
+ * the rendered window are available in history and have no measured offset.
+ * @param {Array<object>} blocks rendered feed rows, oldest first
+ * @param {object} viewport
+ * @param {Array<{top: number, bottom: number}>} viewport.rowBounds rendered row bounds in content coordinates
+ * @param {number} viewport.scrollY current scroll offset
+ * @param {number} viewport.viewportHeight measured viewport height
+ * @param {Array<object>} [viewport.history] full feed history, oldest first
+ * @param {number} [viewport.windowStart] index of the first rendered block in history
+ * @returns {{ block: object, index: number, offset: number | null, beforeWindow?: true } | null} prompt to show
  */
-export function stickyUserForViewport(blocks = [], rowOffsets = [], scrollY = 0, topInset = 40, beforeWindowBlocks = []) {
-  const edge = (Number(scrollY) || 0) + Math.max(0, Number(topInset) || 0);
+export function stickyUserForViewport(
+  blocks,
+  { rowBounds, scrollY, viewportHeight, history = [], windowStart = 0 }
+) {
+  if (viewportHeight <= 0) return null;
+  const viewportBottom = scrollY + viewportHeight;
   let found = null;
   for (let i = 0; i < blocks.length; i++) {
     const block = blocks[i];
-    if (!block || block.type !== "user" || !stickyUserLabel(block)) continue;
-    const offset = Number(rowOffsets?.[i]);
-    if (!Number.isFinite(offset) || offset > edge) continue;
-    found = { block, index: i, offset };
+    if (block?.type !== "user") continue;
+    const { top, bottom } = rowBounds[i];
+    if (!Number.isFinite(top) || !Number.isFinite(bottom)) return null;
+    if (top >= viewportBottom) break;
+    if (bottom > scrollY) return null;
+    if (stickyUserLabel(block)) found = { block, index: i, offset: top };
   }
   if (found) return found;
-  for (let i = (beforeWindowBlocks?.length || 0) - 1; i >= 0; i--) {
-    const block = beforeWindowBlocks[i];
-    if (!block || block.type !== "user" || !stickyUserLabel(block)) continue;
+  for (let i = windowStart - 1; i >= 0; i--) {
+    const block = history[i];
+    if (block?.type !== "user" || !stickyUserLabel(block)) continue;
     return { block, index: i, offset: null, beforeWindow: true };
   }
   return null;

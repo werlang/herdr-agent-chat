@@ -100,8 +100,9 @@ const FEED_PAGE = 8;
 /** Clearance kept above a prompt jumped to from the sticky pill, so the pill never covers its bubble. */
 const STICKY_USER_MARGIN = 44;
 
-/** Rendered height of the sticky pill; with its top offset it forms the edge a prompt balloon must pass to take over the pill. */
-const STICKY_PILL_HEIGHT = 32;
+/** Blank space before the first message, below the history control when present. */
+const FEED_TOP_PADDING = 12;
+const LOAD_EARLIER_ROW = "chat-load-earlier-row";
 
 /** Earlier batches auto-loaded on first read just to fill one screen. */
 const INITIAL_EARLIER_LOADS = 6;
@@ -476,6 +477,7 @@ export default class AgentChat extends View {
     this.scrollY = 0;
     this.scrollFromBottom = 0;
     this._contentHeight = 0;
+    this._feedRowHeights = new Map();
     this._pendingPrepend = null;
     this._feedWidth = -1;
     this._feedHeight = -1;
@@ -714,6 +716,7 @@ export default class AgentChat extends View {
     // lets the refresh below run now instead of being skipped.
     this._generation++;
     this._switchGen++;
+    this._feedRowHeights.clear();
     this._updating = false;
     this._contentHeight = 0;
     this._pendingPrepend = null;
@@ -1335,8 +1338,8 @@ export default class AgentChat extends View {
   }
 
   /**
-   * Scrolls the prompt named by the sticky pill into view, just below the
-   * pill. Freezes the reading window first so the next poll does not snap
+   * Scrolls the prompt named by the sticky pill near the top of the viewport.
+   * Freezes the reading window first so the next poll does not snap
    * back to the live tail. A provisional (still sending) prompt only exists
    * at the tail, so clicking its sticky pill just stays live. A prompt from
    * before the rendered window (`beforeWindow`) is not in the frozen rows:
@@ -1366,7 +1369,7 @@ export default class AgentChat extends View {
       }
     }
     const { maxScroll, rowOffsets } = this.currentFeedLayout();
-    const offset = index >= 0 ? Number(rowOffsets?.[index]) : Number(sticky.offset);
+    const offset = sticky.offset ?? rowOffsets[index];
     if (!Number.isFinite(offset)) return;
     this.scrollY = Math.max(0, Math.min(maxScroll, Math.max(0, offset - STICKY_USER_MARGIN)));
     this.scrollFromBottom = Math.max(0, maxScroll - this.scrollY);
@@ -1519,9 +1522,8 @@ export default class AgentChat extends View {
     const totalHeight = this._contentHeight > 0 ? this._contentHeight : est.totalHeight;
     const maxScroll = Math.max(0, totalHeight - vh);
     // Scroll positions are real pixels (measured content height); the
-    // estimated offsets are not. Rescaling them to the measured height
-    // keeps the sticky pill switching as a prompt actually enters the
-    // viewport instead of after the estimate drift.
+    // estimated offsets are not. Rescaling reduces drift when jumping to a
+    // prompt that has just been added to the window and has no measured offset.
     const rowOffsets =
       this._contentHeight > 0 ? rescaleRowOffsets(est.rowOffsets, est.contentHeight, this._contentHeight) : est.rowOffsets;
     return { visible, start, totalHeight, maxScroll, rowOffsets };
@@ -1654,6 +1656,21 @@ export default class AgentChat extends View {
       this.saveScrollState();
     }
     cx.notify();
+  }
+
+  /**
+   * Tracks rendered row heights for prompt visibility, including when one row
+   * grows and another shrinks without changing the overall content height.
+   * @param {string} key stable row identity
+   * @returns {(size: {height: number}, cx: any) => void} size observer for the current session
+   */
+  observeFeedRow(key) {
+    const generation = this._switchGen;
+    return ({ height }, cx) => {
+      if (generation !== this._switchGen || this._feedRowHeights.get(key) === height) return;
+      this._feedRowHeights.set(key, height);
+      cx.notify();
+    };
   }
 
   /**
@@ -2300,6 +2317,7 @@ export default class AgentChat extends View {
     this._restoredScrollFor = terminal;
     this._contentHeight = 0;
     this._pendingPrepend = null;
+    this._feedRowHeights.clear();
     this.expanded.clear();
     this.setBlocks([]);
     this.returnToLive(cx);
@@ -3869,8 +3887,9 @@ export default class AgentChat extends View {
   feedRow(block, t, monoFont) {
     if (block.type === "spacer") return this.renderRow(block, t, monoFont);
     return div()
-      .id(`feed-row-${block.ekey}`)
+      .id(`feed-row-${this._switchGen}-${block.ekey}`)
       .w_full()
+      .on_size_change(this.observeFeedRow(block.ekey))
       .on_click((_e, cx) => this.onFeedItemClick(block.key, cx))
       .on_mouse_down("right", (_e, cx) => this.onRowCopy(block.key, cx))
       .child(this.renderRow(block, t, monoFont));
@@ -3886,7 +3905,9 @@ export default class AgentChat extends View {
       ? "Load earlier from terminal"
       : "Load earlier messages";
     return h_flex()
+      .id(`${LOAD_EARLIER_ROW}-${this._switchGen}`)
       .w_full()
+      .on_size_change(this.observeFeedRow(LOAD_EARLIER_ROW))
       .justify_center()
       .py(10)
       .child(
@@ -4001,9 +4022,10 @@ export default class AgentChat extends View {
    * The scrolling feed. Rows are laid out top-to-bottom in a deterministic
    * viewport anchored by `scrollFromBottom` (`0` = pinned to live tail).
    * Scrolling up freezes the window and lazy-loads older batches as needed.
+   * The sticky prompt is hidden while any user row intersects the viewport.
    */
   renderFeed(t, monoFont, cx) {
-    const { visible, start, maxScroll, rowOffsets } = this.currentFeedLayout();
+    const { visible, start, maxScroll } = this.currentFeedLayout();
     if (visible.length === 0) return this.renderEmptyFeed(t);
     const scrollY = this.pinned ? maxScroll : Math.max(0, Math.min(maxScroll, this.scrollY || 0));
     this.scrollY = scrollY;
@@ -4020,26 +4042,23 @@ export default class AgentChat extends View {
     else if (canFetchTranscript) children.push(this.renderLoadEarlier(t, cx, "transcript"));
     else if (canFetchCli) children.push(this.renderLoadEarlier(t, cx, "cli"));
 
-    // Sticky prompt pill: the last user message reached at this scroll
-    // point. At the very top it rides below the load-earlier pill (44px row)
-    // instead of covering it, then settles at the top edge as that row
-    // scrolls away. A long turn can fill the bounded window with no user
-    // block (its prompt sits before `start`), so only then look at the
-    // blocks before the window — slicing them on every render of a long
-    // session would be waste. (The prompt itself is loaded by the initial
-    // transcript fetch in updateFromTranscript, which keeps paging earlier
-    // while no user block is loaded.)
     const stickyTop = hasEarlierRow ? Math.max(8, 48 - scrollY) : 8;
-    // The pill switches only when a prompt balloon passes under it: the
-    // governing prompt is the last one whose top is above the pill's bottom
-    // edge (scrollY + stickyTop + pill height), not merely in the viewport.
-    const stickyInset = stickyTop + STICKY_PILL_HEIGHT;
-    let sticky = stickyUserForViewport(visible, rowOffsets, scrollY, stickyInset);
-    if (!sticky && start > 0) {
-      sticky = stickyUserForViewport(visible, rowOffsets, scrollY, stickyInset, this.blocks.slice(0, start));
-    }
+    // Each preceding row contributes to the prompt's position. Wait for its
+    // actual height so wrapped replies cannot shift the visibility boundary.
+    let rowTop = FEED_TOP_PADDING + (hasEarlierRow ? this._feedRowHeights.get(LOAD_EARLIER_ROW) : 0);
+    const sticky = stickyUserForViewport(visible, {
+      scrollY,
+      viewportHeight: this._feedHeight,
+      rowBounds: visible.map((block) => {
+        const top = rowTop;
+        rowTop += this._feedRowHeights.get(block.ekey);
+        return { top, bottom: rowTop };
+      }),
+      history: this.blocks,
+      windowStart: start,
+    });
     const stickyLabel = sticky ? stickyUserLabel(sticky.block) : "";
-    children.push(div().w_full().h(12));
+    children.push(div().w_full().h(FEED_TOP_PADDING));
     for (let i = 0; i < visible.length; i++) {
       children.push(this.feedRow(visible[i], t, monoFont));
     }
