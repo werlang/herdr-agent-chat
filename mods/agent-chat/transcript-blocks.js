@@ -1136,7 +1136,12 @@ export function parseScreenModel(text, app = "") {
     }
 
     if (isOpenCodeApp) {
-      const mode = line.match(/(?:^|\s)(?:Build|Plan)(?:\s+[^\s·]+)?\s+·\s+(.+?)(?:\s+·\s+(\S+))?$/);
+      // A soft-wrapped screen welds the prompt-box border row onto the footer
+      // line ("… · minimal ┃╹▀▀…"); cut there so the border blocks never
+      // become part of the model name. Hints after the variant on the same
+      // line are likewise not model text.
+      const footerLine = line.split(/╹|▀{3,}/)[0].trim();
+      const mode = footerLine.match(/(?:^|\s)(?:Build|Plan)(?:\s+[^\s·]+)?\s+·\s+(.+?)(?:\s+·\s+(\S+))?(?:\s{2,}.*)?$/);
       if (mode) {
         return { model: mode[1].trim(), effort: mode[2]?.toLowerCase() || null };
       }
@@ -1170,10 +1175,10 @@ export function parseScreenModel(text, app = "") {
     const lines = clean.split("\n");
     const border = lines.findLastIndex((line) => /^\s*╹▀{5,}/.test(line));
     for (let i = border - 1; border > 0 && i >= 0; i--) {
-      const line = lines[i].replace(/[┃│]/g, " ").trim();
+      const line = lines[i].replace(/[┃│]/g, " ").split(/╹|▀{3,}/)[0].trim();
       if (!line) continue;
       if (/^Ask anything\b/i.test(line)) break;
-      const footer = line.match(/^(.+?)(?:\s+·\s+(\S+))?$/);
+      const footer = line.match(/^(.+?)(?:\s+·\s+(\S+))?(?:\s{2,}.*)?$/);
       return footer ? { model: footer[1].trim(), effort: footer[2]?.toLowerCase() || null } : null;
     }
   }

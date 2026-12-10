@@ -596,6 +596,21 @@ test("parseScreenModel reads the OpenCode 2.4 footer without a Build/Plan prefix
   assert.equal(parseScreenModel(emptyBox, "opencode"), null);
 });
 
+test("parseScreenModel reads OpenCode footers welded by soft wrap and trailing hints", () => {
+  // A narrow (44-col) screen soft-wraps the prompt box into one line: footer
+  // row, border row, and status row welded together.
+  const welded =
+    "┃ Build · Muse Ember 1.1 F… · minimal ┃╹" + "▀".repeat(40) + " ~/workspaces/node-aec:dev  …/models  shift+tab agents";
+  assert.deepEqual(parseScreenModel(welded, "opencode"), { model: "Muse Ember 1.1 F…", effort: "minimal" });
+  // Hints sharing the footer line after the variant are not model text.
+  const hints = "┃ Build · Muse Ember 1.1 F… · minimal  …/models  shift+tab agents";
+  assert.deepEqual(parseScreenModel(hints, "opencode"), { model: "Muse Ember 1.1 F…", effort: "minimal" });
+  // The 2.4 fallback line likewise stops at the variant.
+  const noPrefix =
+    " ┃ Ask anything…\n ┃ Muse Ember 1.1 F… · minimal  …/models  shift+tab agents\n ╹▀▀▀▀▀▀▀▀▀▀\n";
+  assert.deepEqual(parseScreenModel(noPrefix, "opencode"), { model: "Muse Ember 1.1 F…", effort: "minimal" });
+});
+
 test("Antigravity's split orchestrator footer identifies the selected preset", () => {
   const footer = "esc to cancel                     auto · Orchestrator · Gemini 4 Neon · medium";
   assert.deepEqual(parseScreenModel(footer, "antigravity"), {
