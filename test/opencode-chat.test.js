@@ -312,6 +312,8 @@ const OC_MODELS = [
   { modelID: "glm-5.3", providerID: "opencode-go", name: "GLM-5.3" },
   { modelID: "glm-5.3-flash", providerID: "opencode-go", name: "GLM-5.3-Flash" },
   { modelID: "hy4-flash-free", providerID: "opencode-go", name: "Hy4 flash Free" },
+  { modelID: "muse-ember-1.1-free", providerID: "opencode", name: "Muse Ember 1.1 Free" },
+  { modelID: "muse-ember-1.1-free", providerID: "opencode-go", name: "Muse Ember 1.1 Free" },
 ];
 const OC_PROVIDERS = { opencode: "Default / OpenCode", "opencode-go": "OpenCode Go" };
 
@@ -346,6 +348,28 @@ test("resolveOpenCodeModel prefers the transcript provider and exact ids", () =>
   );
   assert.equal(resolveOpenCodeModel(OC_MODELS, OC_PROVIDERS, "missing-model OpenCode Go"), null);
   assert.equal(resolveOpenCodeModel([], OC_PROVIDERS, "GLM-5.3"), null);
+});
+
+test("resolveOpenCodeModel reads an ellipsized TUI footer name", () => {
+  // A narrow TUI truncates the footer name itself ("Muse Ember 1.1 F…").
+  assert.equal(
+    resolveOpenCodeModel(OC_MODELS, OC_PROVIDERS, "Muse Ember 1.1 F…")?.modelID,
+    "muse-ember-1.1-free"
+  );
+  assert.equal(
+    resolveOpenCodeModel(OC_MODELS, OC_PROVIDERS, "Muse Ember 1.1 F...")?.modelID,
+    "muse-ember-1.1-free"
+  );
+  assert.equal(
+    resolveOpenCodeModel(OC_MODELS, OC_PROVIDERS, "Muse Ember 1.1 F…", "opencode-go")?.providerID,
+    "opencode-go",
+    "the transcript provider wins among duplicate entries"
+  );
+  assert.equal(
+    resolveOpenCodeModel(OC_MODELS, OC_PROVIDERS, "GLM-5.…"),
+    null,
+    "a prefix shared by several models stays unresolved"
+  );
 });
 
 test("extractOpenCodeSessionId reads both object-keyed and array records", () => {

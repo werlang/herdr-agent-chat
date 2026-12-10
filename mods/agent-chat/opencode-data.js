@@ -56,7 +56,9 @@ function normalizeModelLabel(value) {
  * The session store names the model by id, but before a session exists the TUI
  * footer is the only source, and it appends the provider name to the model
  * name ("DeepSeek V4.1 Flash 1017 OpenCode Go"), so an exact name match fails
- * and the picker cannot show its initial model or effort levels.
+ * and the picker cannot show its initial model or effort levels. A narrow
+ * TUI also ellipsizes the name ("Muse Ember 1.1 F…"), which is accepted only
+ * when the prefix names exactly one logical model.
  * @param {Array<{id?: string, modelID?: string, providerID?: string, name?: string}>} models
  * @param {Record<string, string>} providers providerID → display name
  * @param {string|null|undefined} label model id, catalogue name, or TUI footer label
@@ -82,6 +84,30 @@ export function resolveOpenCodeModel(models, providers, label, providerHint = nu
 
   const exact = models.find(matchesLabel);
   if (exact) return exact;
+
+  // A narrow TUI ellipsizes the footer name ("Muse Ember 1.1 F…"): the label
+  // is a prefix of the catalogue name rather than the other way round. Accept
+  // it only when it names exactly one logical model (duplicate entries of the
+  // same model under different providers count as one, with the transcript's
+  // provider winning), so a short shared prefix stays unresolved.
+  const ellipsized = wanted.replace(/(?:…|\.\.\.)\s*$/, "");
+  if (ellipsized !== wanted && ellipsized.length >= 4) {
+    let pool = models.filter((m) => {
+      const name = modelName(m);
+      const id = normalizeModelLabel(modelId(m));
+      return (name && name.startsWith(ellipsized)) || (id && id.startsWith(ellipsized));
+    });
+    if (providerHint) {
+      const hinted = pool.filter((m) => m.providerID === providerHint);
+      if (hinted.length) pool = [...hinted, ...pool.filter((m) => m.providerID !== providerHint)];
+    }
+    const byKey = new Map();
+    for (const m of pool) {
+      const key = `${modelName(m)}|${normalizeModelLabel(modelId(m))}`;
+      if (!byKey.has(key)) byKey.set(key, m);
+    }
+    if (byKey.size === 1) return [...byKey.values()][0];
+  }
 
   // A TUI footer label is "<model name> <provider name>". Keep the longest
   // matching name so "DeepSeek V4.1 Flash 1017" wins over a shorter prefix,
