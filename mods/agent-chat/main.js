@@ -217,6 +217,7 @@ function renderEffortGlyph(effortId, t, highlightMax = false) {
 
   const heights = [3, 5, 7, 9, 11];
   return h_flex()
+    .flex_none()
     .items_end()
     .gap(2)
     .h(12)
@@ -5335,6 +5336,7 @@ export default class AgentChat extends View {
               // Left: Session menu (...), Attach & Queue/Steer toggle
               .child(
                 h_flex()
+                  .flex_none()
                   .items_center()
                   .gap(8)
                   .when(Boolean(sessionCommands(agentApp(findAgent(this.terminal)))), (el) =>
@@ -5408,12 +5410,14 @@ export default class AgentChat extends View {
               // Right: Model + Effort trigger & Primary Action button
               .child(
                 h_flex()
+                  .min_w(0)
                   .items_center()
                   .gap(8)
                   // Model + Effort Trigger
                   .child(
                     h_flex()
                       .id("model-picker-trigger")
+                      .min_w(0)
                       .items_center()
                       .gap(6)
                       .px(10)
@@ -5435,16 +5439,18 @@ export default class AgentChat extends View {
                       })
                       .child(
                         div()
+                          .min_w(0)
+                          .truncate()
                           .text_size(12)
                           .font_medium()
                           .text_color(t.foreground)
                           .child(currentModelInfo.model || "Model")
                       )
                       .when(Boolean(currentModelInfo.effort), (el) =>
-                        el.child(div().text_size(11.5).text_color(t.dim).child(currentModelInfo.effort))
+                        el.child(div().flex_none().text_size(11.5).text_color(t.dim).child(currentModelInfo.effort))
                       )
                       .child(renderEffortGlyph(currentModelInfo.effort, t, true))
-                      .child(svg("mods/agent-chat/icons/chevron-down.svg").size(11).text_color(t.dim))
+                      .child(svg("mods/agent-chat/icons/chevron-down.svg").size(11).flex_none().text_color(t.dim))
                   )
                   // Primary Action Button (Stop / Queue / Steer / Send)
                   .child(
@@ -5459,6 +5465,7 @@ export default class AgentChat extends View {
                           : "chat-send"
                       )
                       .size(32)
+                      .flex_none()
                       .flex()
                       .items_center()
                       .justify_center()
