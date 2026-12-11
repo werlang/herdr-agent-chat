@@ -258,6 +258,12 @@ function toolActionIcon(action) {
   switch (action) {
     case "read":
       return "mods/agent-chat/icons/eye.svg";
+    case "list":
+      return "mods/agent-chat/icons/folder.svg";
+    case "agent":
+      return "mods/agent-chat/icons/bot.svg";
+    case "plan":
+      return "mods/agent-chat/icons/list-checks.svg";
     case "edit":
       return "mods/agent-chat/icons/square-pen.svg";
     case "command":

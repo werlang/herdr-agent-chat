@@ -40,13 +40,27 @@ function basename(path) {
 
 /** Tool names categorized as read operations. */
 const READ_NAMES = new Set([
-  "read", "read_file", "view", "cat", "ls", "glob", "list_dir", "list_resources", "read_resource"
+  "read", "read_file", "view", "view_file", "view_file_outline", "view_code_item", "cat", "read_resource"
+]);
+
+/** Tool names categorized as directory listings. */
+const LIST_NAMES = new Set([
+  "ls", "list", "list_dir", "list_directory", "list_resources"
+]);
+
+/** Tool names that start a sub-agent. */
+const AGENT_NAMES = new Set([
+  "task", "agent", "spawn_agent", "subagent", "invoke_subagent", "delegate", "browser_subagent"
+]);
+
+/** Tool names that write the agent's plan or to-do list. */
+const PLAN_NAMES = new Set([
+  "todowrite", "todo_write", "update_plan", "updateplan", "write_todos", "task_boundary", "exitplanmode"
 ]);
 
 /** Tool names categorized as file edit/write operations. */
 const EDIT_NAMES = new Set([
-  "edit", "write", "create", "update", "multiedit", "notebookedit", "write_file", "edit_file",
-  "write_to_file",
+  "edit", "write", "create", "update", "multiedit", "notebookedit", "write_file", "edit_file", "write_to_file",
   "replace_file_content", "multi_replace_file_content", "apply_patch", "patch"
 ]);
 
@@ -57,12 +71,12 @@ const COMMAND_NAMES = new Set([
 
 /** Tool names categorized as local code search operations. */
 const CODE_SEARCH_NAMES = new Set([
-  "grep", "search", "grep_search", "find_by_name", "codebase_search"
+  "grep", "glob", "search", "grep_search", "find_by_name", "codebase_search", "file_search"
 ]);
 
 /** Tool names categorized as web search or fetching operations. */
 const SEARCH_NAMES = new Set([
-  "webfetch", "websearch", "search_web", "fetch"
+  "webfetch", "websearch", "search_web", "fetch", "read_url_content"
 ]);
 
 /**
@@ -114,7 +128,7 @@ export function extractChangedFiles(_name, input = {}, title = "") {
  * @param {string} name
  * @param {object} [input]
  * @param {string} [title]
- * @returns {{ action: "read"|"edit"|"command"|"code-search"|"search"|"other", changedFiles: string[] }}
+ * @returns {{ action: "read"|"list"|"edit"|"command"|"code-search"|"search"|"agent"|"plan"|"other", changedFiles: string[] }}
  */
 export function classifyTool(name = "", input = {}, title = "") {
   const normName = String(name || "").toLowerCase().trim();
@@ -125,19 +139,27 @@ export function classifyTool(name = "", input = {}, title = "") {
     action = "command";
   } else if (READ_NAMES.has(normName)) {
     action = "read";
+  } else if (LIST_NAMES.has(normName)) {
+    action = "list";
   } else if (CODE_SEARCH_NAMES.has(normName)) {
     action = "code-search";
   } else if (SEARCH_NAMES.has(normName)) {
     action = "search";
+  } else if (AGENT_NAMES.has(normName)) {
+    action = "agent";
+  } else if (PLAN_NAMES.has(normName)) {
+    action = "plan";
   } else if (title) {
     const t = String(title).trim();
     if (/^(?:Edit|Edited|Write|MultiEdit|Patch|NotebookEdit)\b/i.test(t)) {
       action = "edit";
     } else if (/^(?:Ran|Running|Bash|Exec|Run|Terminal|Shell)\b/i.test(t)) {
       action = "command";
-    } else if (/^(?:Read|View|Cat|LS|Glob|List|Explored)\b/i.test(t)) {
+    } else if (/^(?:Read|View|Cat|Explored)\b/i.test(t)) {
       action = "read";
-    } else if (/^(?:Grep|Search|Searched code|Find)\b/i.test(t)) {
+    } else if (/^(?:LS|List|Listed)\b/i.test(t)) {
+      action = "list";
+    } else if (/^(?:Grep|Glob|Search|Searched code|Find)\b/i.test(t)) {
       action = "code-search";
     } else if (/^(?:WebFetch|WebSearch|Fetch|Searched the web)\b/i.test(t)) {
       action = "search";
@@ -170,27 +192,33 @@ function toolGroupActionCount(action, entries) {
 }
 
 /**
+ * Each action's clause, settled and live. Both forms share their shape, so a
+ * running section's header changes words in place ("Running 2 commands" →
+ * "Ran 2 commands") instead of being rewritten.
+ * `{n}` is the count; `one` is used when it is 1.
+ */
+const ACTION_LABELS = {
+  read: { done: ["Read 1 file", "Read {n} files"], live: ["Reading 1 file", "Reading {n} files"] },
+  list: { done: ["Listed 1 directory", "Listed {n} directories"], live: ["Listing 1 directory", "Listing {n} directories"] },
+  edit: { done: ["Changed 1 file", "Changed {n} files"], live: ["Changing 1 file", "Changing {n} files"] },
+  command: { done: ["Ran 1 command", "Ran {n} commands"], live: ["Running 1 command", "Running {n} commands"] },
+  "code-search": { done: ["Searched code 1 time", "Searched code {n} times"], live: ["Searching code", "Searching code {n} times"] },
+  search: { done: ["Searched the web 1 time", "Searched the web {n} times"], live: ["Searching the web", "Searching the web {n} times"] },
+  agent: { done: ["Ran 1 agent", "Ran {n} agents"], live: ["Running 1 agent", "Running {n} agents"] },
+  plan: { done: ["Updated the plan", "Updated the plan {n} times"], live: ["Updating the plan", "Updating the plan"] },
+  other: { done: ["Used 1 tool", "Used {n} tools"], live: ["Using 1 tool", "Using {n} tools"] },
+};
+
+/**
  * Produces a human-readable action label for a count of operations.
  * @param {string} action
  * @param {number} count
+ * @param {boolean} [live] present tense, for a category with a call still running
  * @returns {string}
  */
-function toolGroupActionLabel(action, count) {
-  switch (action) {
-    case "read":
-      return `Read ${count} ${count === 1 ? "file" : "files"}`;
-    case "edit":
-      return `Changed ${count} ${count === 1 ? "file" : "files"}`;
-    case "command":
-      return `Ran ${count} ${count === 1 ? "command" : "commands"}`;
-    case "code-search":
-      return `Searched code ${count} ${count === 1 ? "time" : "times"}`;
-    case "search":
-      return `Searched the web ${count} ${count === 1 ? "time" : "times"}`;
-    case "other":
-    default:
-      return `Used ${count} ${count === 1 ? "tool" : "tools"}`;
-  }
+export function toolGroupActionLabel(action, count, live = false) {
+  const forms = (ACTION_LABELS[action] || ACTION_LABELS.other)[live ? "live" : "done"];
+  return (count === 1 ? forms[0] : forms[1]).replace("{n}", String(count));
 }
 
 /**
@@ -202,8 +230,10 @@ function summaryActionPriority(action) {
   switch (action) {
     case "command":
     case "edit":
+    case "agent":
       return 0;
     case "read":
+    case "list":
     case "code-search":
     case "search":
       return 1;
@@ -259,18 +289,21 @@ export function summarizeToolGroup(tools = []) {
   const summaries = [...groups.entries()].map(([action, entries], index) => {
     const count = toolGroupActionCount(action, entries);
     const failedCount = entries.filter((t) => t.status === "error" || t.status === "failed" || t.hasFailure).length;
+    const live = entries.some((t) => t.status === "running");
     return {
       action,
       index,
       count: entries.length,
       priority: summaryActionPriority(action),
-      label: toolGroupActionLabel(action, count),
+      label: toolGroupActionLabel(action, count, live),
       failedCount,
+      live,
     };
   });
 
+  // What is running now always makes the sentence; then the highest priority.
   const selected = [...summaries]
-    .sort((a, b) => a.priority - b.priority || a.index - b.index)
+    .sort((a, b) => Number(b.live) - Number(a.live) || a.priority - b.priority || a.index - b.index)
     .slice(0, 2)
     .sort((a, b) => a.index - b.index);
 
@@ -667,6 +700,8 @@ function buildToolGroup(tools, { workedLabel = false, thoughts = [], workedMs: w
     status: x.status || "done",
     turn: x.turn ?? undefined,
   }));
+  const running =
+    tools.some((x) => x.status === "running") || thoughtBlocks.some((x) => x.status === "running");
   return {
     type: "tool_group",
     count: tools.length,
@@ -682,21 +717,21 @@ function buildToolGroup(tools, { workedLabel = false, thoughts = [], workedMs: w
     })),
     thoughts: thoughtBlocks,
     summary: workedLabel
-      ? workedMs > 0
+      ? running
+        ? "Working"
+        : workedMs > 0
         ? `Worked for ${formatWorkedFor(workedMs)}`
         : "Worked"
       : groupSummary.summary,
     // "Ran 3 commands and read 2 files": what a worked section did, shown
-    // beside its duration so the section reads without being opened.
+    // beside its duration so the section reads without being opened. Live
+    // clauses ("Running 1 command") while a call in it still runs.
     activity: workedLabel && tools.length > 0 ? groupSummary.summary : "",
     summaryKind: tools.length > 0 ? groupSummary.summaryKind : "thought",
     hasFailure: groupSummary.hasFailure,
-    changes: summarizeChanges(tools),
     changedFiles: groupSummary.changedFiles,
-    status:
-      tools.some((x) => x.status === "running") || thoughtBlocks.some((x) => x.status === "running")
-        ? "running"
-        : "done",
+    changes: summarizeChanges(tools),
+    status: running ? "running" : "done",
     turn: tools[0]?.turn ?? thoughtBlocks[0]?.turn ?? undefined,
     durationMs: workedMs || undefined,
   };
