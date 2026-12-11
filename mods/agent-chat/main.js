@@ -91,6 +91,7 @@ import { attachOpenCodeSession, openCodeModelRef } from "./opencode-attach.js";
 import { runSessionCommand, sessionCommands } from "./session-commands.js";
 import { AntigravityTranscript } from "./antigravity-transcript.js";
 import { CopilotTranscript } from "./copilot-transcript.js";
+import { nextRevealLength, revealStart, REVEAL_STEP_MS } from "./paced-reveal.js";
 import { currentPromptKey, promptOutline } from "./prompt-outline.js";
 import { remapByEkey, renameRows, shiftedEkeys } from "./frozen-keys.js";
 
@@ -511,6 +512,11 @@ export default class AgentChat extends View {
     this._updatingSince = 0;
     this._generation = 0;
     this._switchGen = 0;
+    /** `_switchGen` of the last feed applied: pacing starts from the second. */
+    this._pacedGen = -1;
+    /** The reply being revealed: `{ekey, full, shown, original}` (paced-reveal.js). */
+    this._reveal = null;
+    this._revealPending = false;
     this._verifiedPaths = false;
     this.claudeModels = [];
     this.models = []; // OpenCode's catalogue: { id, modelID, providerID, name }
@@ -1220,7 +1226,11 @@ export default class AgentChat extends View {
     const contentChanged = blockKeys !== this._blockKeys;
     this._signature = signature;
     this._blockKeys = blockKeys;
-    this.setBlocks(blocks);
+    // Only once this terminal's feed is on screen: its first read, a reload or
+    // a switch back draws history at once.
+    const paceable = this._pacedGen === this._switchGen;
+    this._pacedGen = this._switchGen;
+    this.setBlocks(paceable ? this.paceTail(blocks, cx) : this.endReveal(blocks));
 
     if (this.restoreScrollState()) {
       cx.notify();
@@ -1278,6 +1288,8 @@ export default class AgentChat extends View {
     try {
       const saved = shared("agent-chat.scrollState")?.[this.terminal];
       if (!saved || saved.pinned || (!(saved.scrollFromBottom > 0) && !(saved.scrollY >= 0))) return false;
+      // The frozen window copies the rows: they must hold whole replies.
+      this.finishReveal();
       const count = Math.max(FEED_WINDOW, saved.windowCount || FEED_WINDOW);
       this.windowStart = Math.max(0, this.blocks.length - count);
       this.readingStart = this.windowStart;
@@ -1354,12 +1366,117 @@ export default class AgentChat extends View {
   }
 
   /**
+   * Starts or continues revealing the newest reply when its text is new
+   * (see paced-reveal.js). The reply is replaced, in a copy of `blocks`, by a
+   * copy holding the part shown so far; `revealFull` keeps the whole text.
+   * Only while the live tail is drawn: a reader scrolled away sees it whole.
+   * @param {Array<object>} blocks the incoming feed (reader-owned objects are not changed)
+   * @param {any} cx
+   * @returns {Array<object>}
+   */
+  paceTail(blocks, cx) {
+    const index = blocks.findLastIndex((b) => b.type === "assistant");
+    const lastUser = blocks.findLastIndex((b) => b.type === "user");
+    if (this.demo || !this.pinned || this.readingBlocks || !this._shown || index < 0 || index < lastUser) {
+      return this.endReveal(blocks);
+    }
+    const next = blocks[index];
+    // A reveal in progress continues from its position (revealStart).
+    const start = revealStart(next, this._reveal, this.blocks);
+    if (start === null) return this.endReveal(blocks);
+    this._reveal = { ekey: next.ekey, full: next.text, shown: start, original: next };
+    const out = blocks.slice();
+    out[index] = this.revealCopy(next, start);
+    this.scheduleReveal(cx);
+    return out;
+  }
+
+  /**
+   * A reply cut to its first `shown` characters. Its key names the length, so
+   * each step rebuilds the row; the Markdown is parsed again by annotateRows.
+   * @param {object} block
+   * @param {number} shown
+   * @returns {object}
+   */
+  revealCopy(block, shown) {
+    return {
+      ...block,
+      text: block.text.slice(0, shown),
+      revealFull: block.text,
+      key: `${block.ekey}:reveal${shown}`,
+      mdChunks: undefined,
+      mdBlocks: undefined,
+    };
+  }
+
+  /**
+   * Stops any reveal; the feed shows every reply in full.
+   * @param {Array<object>} blocks
+   * @returns {Array<object>} the same blocks
+   */
+  endReveal(blocks) {
+    this._reveal = null;
+    return blocks;
+  }
+
+  /** Draws the newest reply whole now, when a reveal is under way. */
+  finishReveal() {
+    const reveal = this._reveal;
+    if (!reveal) return;
+    this._reveal = null;
+    const index = this.blocks.findIndex((b) => b.ekey === reveal.ekey && b.revealFull !== undefined);
+    if (index < 0) return;
+    const blocks = this.blocks.slice();
+    blocks[index] = reveal.original;
+    this.setBlocks(blocks);
+  }
+
+  /** One reveal step after `REVEAL_STEP_MS`; at most one is pending. */
+  scheduleReveal(cx) {
+    if (this._revealPending) return;
+    this._revealPending = true;
+    cx.timer.after(REVEAL_STEP_MS, (cx) => {
+      this._revealPending = false;
+      this.revealStep(cx);
+    });
+  }
+
+  /** Shows the next words of the reply being revealed. */
+  revealStep(cx) {
+    const reveal = this._reveal;
+    if (!reveal) return;
+    if (!this.pinned || this.readingBlocks || !this._shown) {
+      this.finishReveal();
+      cx.notify();
+      return;
+    }
+    const index = this.blocks.findIndex((b) => b.ekey === reveal.ekey && b.revealFull === reveal.full);
+    if (index < 0) {
+      this._reveal = null;
+      return;
+    }
+    reveal.shown = nextRevealLength(reveal.full, reveal.shown);
+    const blocks = this.blocks.slice();
+    if (reveal.shown >= reveal.full.length) {
+      blocks[index] = reveal.original;
+      this._reveal = null;
+    } else {
+      blocks[index] = this.revealCopy(reveal.original, reveal.shown);
+    }
+    this.setBlocks(blocks);
+    cx.notify();
+    if (this._reveal) this.scheduleReveal(cx);
+  }
+
+  /**
    * Freezes the window the person is reading. From here on, new turns wait
    * in `this.blocks` instead of moving their view.
    * @param {any} cx
    */
   startReading(cx) {
     if (this.readingBlocks) return;
+    // The frozen window copies the rows: they must hold whole replies.
+    this.finishReveal();
     if (this.pinned) {
       const { maxScroll } = this.currentFeedLayout();
       this.scrollY = maxScroll;
@@ -1539,6 +1656,9 @@ export default class AgentChat extends View {
 
         const data = JSON.parse(res.stdout);
         const parsed = parseConversation(data.text || "");
+        // Earlier rows are merged with the drawn ones and cached: they must be
+        // whole, and a reveal may have started while the scrollback was read.
+        this.finishReveal();
         const { merged, addedCount } = prependEarlierBlocks(parsed, this.blocks);
         this._cliLines = nextLines;
         this.rawText = data.text || this.rawText;
@@ -2596,7 +2716,7 @@ export default class AgentChat extends View {
         ? block.tools.map((x) => [x.title, x.detail].filter(Boolean).join("\n")).join("\n\n")
         : block?.type === "tool"
         ? [block.title, block.detail].filter(Boolean).join("\n")
-        : block?.text;
+        : block?.revealFull ?? block?.text;
     if (!text) return;
     this.copy(text, block.ekey, cx);
   }
