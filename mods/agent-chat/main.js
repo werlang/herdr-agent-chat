@@ -91,6 +91,7 @@ import { attachOpenCodeSession, openCodeModelRef } from "./opencode-attach.js";
 import { runSessionCommand, sessionCommands } from "./session-commands.js";
 import { AntigravityTranscript } from "./antigravity-transcript.js";
 import { CopilotTranscript } from "./copilot-transcript.js";
+import { currentPromptKey, promptOutline } from "./prompt-outline.js";
 import { remapByEkey, renameRows, shiftedEkeys } from "./frozen-keys.js";
 
 /** Width of the reading column, in px. */
@@ -111,6 +112,12 @@ const LOAD_EARLIER_ROW = "chat-load-earlier-row";
 const INITIAL_EARLIER_LOADS = 6;
 /** Earlier batches auto-loaded on first read while no user prompt is loaded yet (a giant single turn can run to hundreds of transcript rows). */
 const INITIAL_USERLESS_LOADS = 40;
+/** Earlier batches one search reads at most while looking for the prompt above a scrolled view. */
+const PROMPT_SEARCH_LOADS = 40;
+/** Transcript records one search batch reads (OpenCode: messages, 60). */
+const PROMPT_SEARCH_BATCH_LINES = 400;
+/** Searches in a row that may come back without a prompt before the chat stops looking. */
+const PROMPT_SEARCH_TRIES = 3;
 
 /** Show the model search input when more than this many models are available. */
 const MODEL_SEARCH_THRESHOLD = 6;
@@ -600,8 +607,8 @@ export default class AgentChat extends View {
 
     this.primeScreenModel(cx);
 
-    // `props.open` ("model" | "agent" | "session") starts with that picker
-    // open, so it can be looked at without a click.
+    // `props.open` ("model" | "agent" | "session" | "outline") starts with
+    // that picker open, so it can be looked at without a click.
     if (p?.open === "model") {
       this.modelMenuOpen = true;
       this.refreshModels(cx);
@@ -844,6 +851,22 @@ export default class AgentChat extends View {
       if (!shown) this.syncTranscriptWatch(cx, null);
     }
     if (!shown) return;
+    // Scrolled into a turn whose prompt is not loaded: page earlier batches in,
+    // the way "Load earlier messages" does, one per poll, until one holds it.
+    // The budget counts batches read in a row without finding a prompt.
+    if (!this._promptMissing || this._promptSearchGen !== this._switchGen) {
+      this._promptSearchGen = this._switchGen;
+      this._promptLoads = 0;
+    }
+    if (this._promptMissing && !this._transcriptFetching) {
+      if (this.readingBlocks && this.readingStart > 0) {
+        // Older rows already loaded come first: no read needed.
+        this.loadEarlier(cx);
+      } else if (this._promptLoads < PROMPT_SEARCH_TRIES) {
+        this._promptLoads++;
+        this.fetchEarlierFromTranscript(cx, { untilPrompt: true });
+      }
+    }
 
     if (this.followFocused) {
       const f = focused();
@@ -1455,7 +1478,16 @@ export default class AgentChat extends View {
     let index = this.readingBlocks.findIndex(sameBlock);
     if (index < 0) {
       const sourceIndex = this.blocks.findIndex(sameBlock);
-      if (sourceIndex >= 0 && sourceIndex < this.readingStart) {
+      if (sourceIndex >= this.readingStart) {
+        // A prompt that arrived after the window froze (the prompt list shows
+        // it): freeze again at the live tail.
+        this.returnToLive(cx, { restoreTerminal: false });
+        this.startReading(cx);
+        if (!this.readingBlocks) return;
+        index = this.readingBlocks.findIndex(sameBlock);
+      }
+      // Above the window: expand it up to the prompt.
+      if (index < 0 && sourceIndex >= 0 && sourceIndex < this.readingStart) {
         this._pendingPrepend = null;
         this.readingBlocks = cloneBlocks(this.blocks.slice(sourceIndex, this.readingStart)).concat(this.readingBlocks);
         this.readingStart = sourceIndex;
@@ -1545,7 +1577,7 @@ export default class AgentChat extends View {
    * and prepends the newly discovered blocks above the current frozen window.
    * @param {any} cx
    */
-  fetchEarlierFromTranscript(cx) {
+  fetchEarlierFromTranscript(cx, { untilPrompt = false } = {}) {
     if (
       this._transcriptFetching ||
       !this.transcript?.hasEarlier ||
@@ -1562,7 +1594,23 @@ export default class AgentChat extends View {
 
     cx.spawn(async (cx) => {
       try {
-        const res = await transcript.loadEarlier();
+        // Looking for a prompt reads bigger batches: each batch re-reads every
+        // loaded record, so few large ones beat many small ones.
+        const batch = untilPrompt ? (transcript instanceof OpenCodeTranscript ? 60 : PROMPT_SEARCH_BATCH_LINES) : undefined;
+        let res = await transcript.loadEarlier(batch);
+        // Looking for a prompt: keep reading batches until the rows added
+        // above hold one, and draw them once.
+        const addsPrompt = (r) =>
+          r.blocks.slice(0, Math.max(0, r.blocks.length - this.blocks.length)).some((b) => b?.type === "user" && stickyUserLabel(b));
+        for (
+          let loads = 1;
+          untilPrompt && res?.changed && Array.isArray(res.blocks) && transcript.hasEarlier && loads < PROMPT_SEARCH_LOADS && !addsPrompt(res);
+          loads++
+        ) {
+          const next = await transcript.loadEarlier(batch);
+          if (!next?.changed) break;
+          res = next;
+        }
         if (switchGen !== this._switchGen || this.terminal !== terminal || this.transcript !== transcript) return;
         if (res?.changed && Array.isArray(res.blocks)) {
           if (!this.readingBlocks) this.startReading(cx);
@@ -4074,8 +4122,9 @@ export default class AgentChat extends View {
    * @param {any} t theme
    * @param {any} cx
    * @param {number} top px offset from the feed top
+   * @param {number} [rightInset] right padding, wider to clear the prompts button
    */
-  renderStickyUserPill(sticky, label, t, cx, top) {
+  renderStickyUserPill(sticky, label, t, cx, top, rightInset = 24) {
     const tip = label.length > 240 ? `${label.slice(0, 240)}…` : label;
     return h_flex()
       .absolute()
@@ -4087,7 +4136,8 @@ export default class AgentChat extends View {
         h_flex()
           .w_full()
           .max_w(COLUMN)
-          .px(24)
+          .pl(24)
+          .pr(rightInset)
           .child(
             h_flex()
               .id("chat-sticky-user")
@@ -4110,6 +4160,61 @@ export default class AgentChat extends View {
               .child(div().min_w(0).truncate().text_size(12.5).text_color(t.foreground).child(label))
           )
       );
+  }
+
+  /**
+   * The prompt rail at the feed's right edge, centered: one thick line per
+   * loaded prompt, oldest at the top. The line of the prompt being read
+   * (currentPromptKey) and the one under the pointer stand out; resting on a
+   * line shows its prompt, and a click scrolls to it.
+   * @param {Array<{block: object, label: string, number: number}>} outline from promptOutline, oldest first
+   * @param {string|null} currentKey the ekey of the prompt being read
+   * @param {any} t theme
+   */
+  renderPromptRail(outline, currentKey, t) {
+    const feedHeight = this._feedHeight > 0 ? this._feedHeight : 420;
+    // Lines spread out up to 14px apart, and pack closer when there are many.
+    const rowH = Math.max(5, Math.min(14, (feedHeight - 48) / outline.length));
+    const rows = outline.map(({ block, label, number }) => {
+      const current = block.ekey === currentKey;
+      const hovered = block.ekey === this.railHover;
+      return h_flex()
+        .id(`chat-rail-${block.ekey}`)
+        .w(36)
+        .h(rowH)
+        .flex_none()
+        .items_center()
+        .justify_end()
+        .pr(8)
+        .cursor_pointer()
+        .tooltip(`${number}. ${label}`)
+        .on_hover((over, cx) => {
+          if (over) this.railHover = block.ekey;
+          else if (this.railHover === block.ekey) this.railHover = null;
+          cx.notify();
+        })
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          this.scrollToStickyUser({ block, offset: null }, cx);
+          cx.notify();
+        })
+        .child(
+          div()
+            .h(Math.min(4, Math.max(2, rowH - 3)))
+            .w(current || hovered ? 22 : 14)
+            .rounded_full()
+            .bg(current ? t.accent : hovered ? t.foreground : withAlpha(t.dim, "80"))
+        );
+    });
+    return v_flex()
+      .id("chat-prompt-rail")
+      .absolute()
+      .top(0)
+      .bottom(0)
+      .right(0)
+      .w(36)
+      .justify_center()
+      .child(v_flex().w_full().children(rows));
   }
 
   /**
@@ -4140,18 +4245,58 @@ export default class AgentChat extends View {
     // Each preceding row contributes to the prompt's position. Wait for its
     // actual height so wrapped replies cannot shift the visibility boundary.
     let rowTop = FEED_TOP_PADDING + (hasEarlierRow ? this._feedRowHeights.get(LOAD_EARLIER_ROW) : 0);
+    const bounds = visible.map((block) => {
+      const top = rowTop;
+      rowTop += this._feedRowHeights.get(block.ekey);
+      return { top, bottom: rowTop };
+    });
     const sticky = stickyUserForViewport(visible, {
       scrollY,
       viewportHeight: this._feedHeight,
-      rowBounds: visible.map((block) => {
-        const top = rowTop;
-        rowTop += this._feedRowHeights.get(block.ekey);
-        return { top, bottom: rowTop };
-      }),
+      rowBounds: bounds,
       history: this.blocks,
       windowStart: start,
     });
     const stickyLabel = sticky ? stickyUserLabel(sticky.block) : "";
+    // Scrolled into a turn whose prompt is not loaded (no prompt starts above
+    // the reading line): the next poll pages earlier rows in, so the pill and
+    // the rail can name it. A row not measured yet waits for its height.
+    const readingLine = scrollY + Math.max(0, this._feedHeight) * 0.3;
+    this._promptMissing =
+      Boolean(this.readingBlocks) &&
+      !this.blocks.slice(0, start).some((b) => b?.type === "user" && stickyUserLabel(b)) &&
+      !visible.some((b, i) => b?.type === "user" && stickyUserLabel(b) && !(bounds[i]?.top > readingLine));
+    const outline = this.demo && !this.blocks.length ? [] : promptOutline(this.blocks);
+    const showOutline = outline.length >= 2;
+    const currentKeyValue = () => showOutline
+      ? currentPromptKey(visible, bounds, {
+          scrollY,
+          viewportHeight: this._feedHeight,
+          pinned: this.pinned,
+          history: this.blocks,
+          windowStart: start,
+        })
+      : null;
+    const currentKey = currentKeyValue();
+    if (this._probeOn) {
+      this._probe = {
+        scrollY,
+        maxScroll,
+        viewportHeight: this._feedHeight,
+        pinned: this.pinned,
+        frozen: Boolean(this.readingBlocks),
+        windowStart: start,
+        history: this.blocks.length,
+        pill: sticky ? { label: stickyLabel.slice(0, 80), ekey: sticky.block.ekey, offset: sticky.offset } : null,
+        rail: outline.map((o) => ({ ekey: o.block.ekey, label: o.label.slice(0, 50), current: o.block.ekey === currentKey })),
+        users: visible
+          .map((b, i) => ({ b, i }))
+          .filter(({ b }) => b.type === "user")
+          .map(({ b, i }) => ({ ekey: b.ekey, label: stickyUserLabel(b).slice(0, 50), top: bounds[i]?.top, bottom: bounds[i]?.bottom })),
+        unmeasured: visible.filter((b) => !(this._feedRowHeights.get(b.ekey) > 0)).length,
+        duplicateEkeys: visible.length - new Set(visible.map((b) => b.ekey)).size,
+      };
+    }
     children.push(div().w_full().h(FEED_TOP_PADDING));
     for (let i = 0; i < visible.length; i++) {
       children.push(this.feedRow(visible[i], t, monoFont));
@@ -4160,6 +4305,7 @@ export default class AgentChat extends View {
 
     return v_flex()
       .id("chat-feed-container")
+      .relative()
       .on_mouse_down("left", (_e, cx) => this.markTerminalRead(cx))
       .flex_1()
       .min_h(0)
@@ -4184,10 +4330,13 @@ export default class AgentChat extends View {
           )
           .when(!this.pinned && this.scrollFromBottom > 12, (el) => el.child(this.renderScrollPill(t, cx)))
           .when(sticky && stickyLabel, (el) =>
-            el.child(this.renderStickyUserPill(sticky, stickyLabel, t, cx, stickyTop))
+            el.child(this.renderStickyUserPill(sticky, stickyLabel, t, cx, stickyTop, showOutline ? 44 : 24))
           )
       )
-      .when(this.status === "working", (el) => el.child(this.renderWorkingBar(t)));
+      .when(this.status === "working", (el) => el.child(this.renderWorkingBar(t)))
+      // Over the feed but outside its viewport.
+      .when(showOutline, (el) => el.child(this.renderPromptRail(outline, currentKey, t)))
+      .when(Boolean(this.diffView), (el) => el.child(this.renderDiffView(t, monoFont)));
   }
 
   /**
