@@ -505,7 +505,11 @@ export default class AgentChat extends View {
     this.pickerOpen = false;
     this.modelMenuOpen = false;
     this.sessionMenuOpen = false;
+    /** The prompt rail's line under the pointer (renderPromptRail), by ekey. */
+    this.railHover = null;
+    /** The diff a changed-file chip opened over the feed (renderDiffView), or null. */
     this.diffView = null;
+    /** Replies whose changed-file chips are all shown ("+N more" clicked), by ekey. */
     this.allFilesShown = new Set();
     this.copiedKey = null;
     this.pinned = true;
