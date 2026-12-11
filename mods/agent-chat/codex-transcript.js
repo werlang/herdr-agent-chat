@@ -159,9 +159,13 @@ export function ingestCodexEntry(state, entry) {
   }
 
   if (item.type === "FileChange") {
-    const paths = Array.isArray(item.changes) ? item.changes.map((c) => c?.path).filter(Boolean) : [];
-    const input = { paths };
+    const changes = codexFileChanges(item.changes);
+    const paths = changes.map((c) => c.path);
+    // The diffs stay in the input so the reply can count lines per file.
+    const input = { paths, changes };
     const classified = classifyTool("apply_patch", input);
+    // Rollouts write "completed"; a "failed" or "declined" patch changed nothing.
+    const failed = /^(?:failed|declined|error)$/i.test(String(item.status || ""));
     state.items.push({
       type: "tool",
       name: "apply_patch",
@@ -294,6 +298,30 @@ const PY_NAMED_CODEX = [
   "    if any(t and (t.startswith(base) if cut else t == name) for t in (title, label)) and os.path.isfile(path):",
   "        print(path); break",
 ].join("\n");
+
+/**
+ * A `FileChange` item's `changes` as a list. Rollouts write an object keyed by
+ * path: `{"/abs/a.js": {"type": "update", "unified_diff": "@@ …"}}`, or
+ * `{"type": "add", "content": "…"}` for a new file; a list of `{path, …}` is
+ * accepted too.
+ * @param {unknown} changes
+ * @returns {Array<{path: string, type?: string, diff?: string, content?: string}>}
+ */
+export function codexFileChanges(changes) {
+  const entries = Array.isArray(changes)
+    ? changes.map((c) => [c?.path, c])
+    : changes && typeof changes === "object"
+    ? Object.entries(changes)
+    : [];
+  return entries
+    .filter(([path, c]) => typeof path === "string" && path && c && typeof c === "object")
+    .map(([path, c]) => ({
+      path,
+      type: typeof c.type === "string" ? c.type : undefined,
+      diff: typeof c.unified_diff === "string" ? c.unified_diff : typeof c.diff === "string" ? c.diff : undefined,
+      content: typeof c.content === "string" ? c.content : undefined,
+    }));
+}
 
 export class CodexTranscript {
   constructor(terminal) {

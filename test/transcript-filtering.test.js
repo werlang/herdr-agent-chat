@@ -680,3 +680,44 @@ test("screen parsers stay fast on a soft-wrapped single-line screen", async () =
 test("screenAwaitsChoice ignores trailing blank screen rows", () => {
   assert.equal(screenAwaitsChoice("Overwrite file? (y/n)" + "\n".repeat(120)), true);
 });
+
+test("a Codex FileChange, as rollouts write it, gives its reply per-file counts", async () => {
+  const { itemsToBlocks } = await import("../mods/agent-chat/transcript-blocks.js");
+  const state = { items: [], tools: new Map(), model: null, effort: null, sessionId: null };
+  const done = (item) => ({ type: "event_msg", payload: { type: "item_completed", item } });
+  ingestCodexEntry(state, done({ type: "UserMessage", content: "fix it" }));
+  ingestCodexEntry(
+    state,
+    done({
+      type: "FileChange",
+      changes: {
+        "/r/a.js": { type: "update", unified_diff: "@@ -1,2 +1,3 @@\n keep\n-old\n+new\n+more" },
+        "/r/notes.md": { type: "add", content: "# Notes\n- one\n- two\n" },
+        "/r/old.txt": { type: "delete", content: "a\nb\n" },
+      },
+    })
+  );
+  ingestCodexEntry(state, done({ type: "AgentMessage", content: "Done." }));
+  const reply = itemsToBlocks(state.items, false).find((b) => b.type === "assistant");
+  assert.deepEqual(reply.changedFiles, ["/r/a.js", "/r/notes.md", "/r/old.txt"]);
+  assert.deepEqual(reply.changes, [
+    { file: "/r/a.js", added: 2, removed: 1 },
+    { file: "/r/notes.md", added: 3, removed: 0 },
+    { file: "/r/old.txt", added: 0, removed: 2 },
+  ]);
+});
+
+test("a failed Codex FileChange counts nothing", async () => {
+  const { itemsToBlocks } = await import("../mods/agent-chat/transcript-blocks.js");
+  const state = { items: [], tools: new Map(), model: null, effort: null, sessionId: null };
+  const done = (item) => ({ type: "event_msg", payload: { type: "item_completed", item } });
+  ingestCodexEntry(state, done({ type: "UserMessage", content: "fix it" }));
+  ingestCodexEntry(
+    state,
+    done({ type: "FileChange", status: "failed", changes: { "/r/a.js": { type: "update", unified_diff: "@@ -1 +1 @@\n-a\n+b" } } })
+  );
+  ingestCodexEntry(state, done({ type: "AgentMessage", content: "Could not apply." }));
+  const blocks = itemsToBlocks(state.items, false);
+  assert.equal(blocks.find((b) => b.type === "tool").hasFailure, true);
+  assert.equal(blocks.find((b) => b.type === "assistant").changedFiles, undefined);
+});

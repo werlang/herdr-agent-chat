@@ -613,7 +613,8 @@ export function parseConversation(rawText) {
     if (!currentToolGroup) return;
     if (currentToolGroup.length === 1) {
       const single = currentToolGroup[0];
-      if (single.changedFiles?.length > 0) {
+      // A failed edit changed nothing.
+      if (single.changedFiles?.length > 0 && !single.hasFailure) {
         lastChangedFiles.push(...single.changedFiles);
       }
       finalBlocks.push(single);

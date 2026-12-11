@@ -155,8 +155,27 @@ function previewItems() {
     },
     tool("bash", { command: "wc -l src/session-store.js" }, "bash · wc -l session-store.js", "412 src/session-store.js"),
     tool("bash", { command: "npm test -- session-store" }, "bash · npm test -- session-store", "✔ 18 tests passed"),
-    tool("edit", { file_path: "src/session-store.js" }, "edit · session-store.js", "+ export function applyDelta(previous, next) { … }"),
-    tool("edit", { file_path: "src/feed.js" }, "edit · feed.js", "merge the delta into the existing blocks"),
+    tool(
+      "edit",
+      {
+        file_path: "src/session-store.js",
+        old_string: "export function snapshot(rows) {\n  return rows.map(toBlock);\n}",
+        new_string:
+          "export function snapshot(rows) {\n  return rows.map(toBlock);\n}\n\nexport function applyDelta(previous, next) {\n  const bySeq = new Map(previous.map((b) => [b.seq, b]));\n  return next.map((row) => bySeq.get(row.seq) ?? toBlock(row));\n}",
+      },
+      "edit · session-store.js",
+      "+ export function applyDelta(previous, next) { … }"
+    ),
+    tool(
+      "edit",
+      {
+        file_path: "src/feed.js",
+        old_string: "this.blocks = snapshot(rows);",
+        new_string: "this.blocks = applyDelta(this.blocks, rows);",
+      },
+      "edit · feed.js",
+      "merge the delta into the existing blocks"
+    ),
     tool("bash", { command: "npm run lint" }, "bash · npm run lint", "24 files, no issues"),
     { type: "assistant", text: PREVIEW_MARKDOWN, seq: 2, ...turn },
     { type: "user", text: "What happens if I scroll up while it streams?", seq: 3, turn: 3 },

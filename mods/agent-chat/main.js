@@ -96,6 +96,7 @@ import { CopilotTranscript } from "./copilot-transcript.js";
 import { nextRevealLength, revealStart, REVEAL_STEP_MS } from "./paced-reveal.js";
 import { currentPromptKey, promptOutline } from "./prompt-outline.js";
 import { remapByEkey, renameRows, shiftedEkeys } from "./frozen-keys.js";
+import { changeTotals, fileDiff, turnTools } from "./change-stats.js";
 
 /** Width of the reading column, in px. */
 const COLUMN = 760;
@@ -349,6 +350,20 @@ function withAlpha(color, alphaHex) {
 }
 
 /**
+ * The files a reply's summary lists, with their line counts, as one string.
+ * @param {object} b
+ * @returns {string}
+ */
+function changesKey(b) {
+  if (!b.changedFiles?.length && !b.changes?.length) return "";
+  return (
+    (b.changedFiles || []).join(",") +
+    "|" +
+    (b.changes || []).map((c) => `${c.file}+${c.added}-${c.removed}`).join(",")
+  );
+}
+
+/**
  * Whether two blocks at the same `ekey` draw the same content. Transcript
  * readers reuse the underlying strings for unchanged turns, so most checks are
  * reference comparisons and a stream only hashes the row that grew.
@@ -390,7 +405,8 @@ function sameBlockContent(a, b) {
     a.action === b.action &&
     a.detail === b.detail &&
     a.status === b.status &&
-    a.duration === b.duration
+    a.duration === b.duration &&
+    changesKey(a) === changesKey(b)
   );
 }
 
@@ -424,7 +440,7 @@ function assignKeys(blocks, previous) {
         ? b.tools.map((x) => `${x.title}|${x.status}|${x.action ?? ""}|${x.detail ?? ""}`).join("\n") +
           `|${b.summary ?? ""}|${b.summaryKind ?? ""}|` +
           (b.thoughts || []).map((x) => `${x.status}|${x.text}`).join("\n")
-        : `${b.text ?? ""}|${b.title ?? ""}|${b.action ?? ""}|${b.detail ?? ""}|${b.status ?? ""}|${b.duration ?? ""}`;
+        : `${b.text ?? ""}|${b.title ?? ""}|${b.action ?? ""}|${b.detail ?? ""}|${b.status ?? ""}|${b.duration ?? ""}|${changesKey(b)}`;
     b.key = `${b.ekey}:${contentHash(body)}`;
   }
   return blocks;
@@ -483,6 +499,8 @@ export default class AgentChat extends View {
     this.pickerOpen = false;
     this.modelMenuOpen = false;
     this.sessionMenuOpen = false;
+    this.diffView = null;
+    this.allFilesShown = new Set();
     this.copiedKey = null;
     this.pinned = true;
     this.readingBlocks = null;
@@ -629,6 +647,11 @@ export default class AgentChat extends View {
       this.pickerOpen = true;
     } else if (p?.open === "session") {
       this.sessionMenuOpen = true;
+    } else if (p?.open === "diff") {
+      // The first changed file of the last reply that has one.
+      const reply = [...this.blocks].reverse().find((b) => b.type === "assistant" && b.changedFiles?.length);
+      const file = reply?.changedFiles[0];
+      if (file) this.openFileDiff(reply, file, (reply.changes || []).find((c) => c.file === file), cx);
     }
 
     this.updateGitBranch();
@@ -741,6 +764,7 @@ export default class AgentChat extends View {
     // lets the refresh below run now instead of being skipped.
     this._generation++;
     this._switchGen++;
+    this.diffView = null;
     this._feedRowHeights.clear();
     this._updating = false;
     this._contentHeight = 0;
@@ -1916,7 +1940,11 @@ export default class AgentChat extends View {
    */
   handleKeyDown(event, cx) {
     const key = String(event?.keystroke || event?.key || "").toLowerCase();
-    if (key === "pageup") {
+    if (key === "escape" && this.diffView) {
+      this.diffView = null;
+      cx.notify();
+      cx.stop_propagation?.();
+    } else if (key === "pageup") {
       this.pageScroll(1, cx);
       cx.stop_propagation?.();
     } else if (key === "pagedown") {
@@ -2610,6 +2638,7 @@ export default class AgentChat extends View {
     // Reads already in flight belong to the old view; the new generation drops them.
     this._generation++;
     this._switchGen++;
+    this.diffView = null;
     this._updating = false;
     // A fresh reader resolves the agent's current session from scratch.
     this.transcript = null;
@@ -3371,6 +3400,19 @@ export default class AgentChat extends View {
 
     if (block.type === "assistant") {
       const changedFiles = block.changedFiles || [];
+      // Line counts per file; a file an edit named without its text counts 0.
+      const changeByFile = new Map((block.changes || []).map((c) => [c.file, c]));
+      const totals = changeTotals(block.changes || []);
+      const addColor = t.ansi2 || "#22c55e";
+      const removeColor = t.ansi1 || "#ef4444";
+      const counts = (added, removed, size) =>
+        h_flex()
+          .flex_none()
+          .gap(4)
+          .font_family(monoFont)
+          .text_size(size)
+          .when(added > 0, (el) => el.child(div().text_color(addColor).child(`+${added}`)))
+          .when(removed > 0, (el) => el.child(div().text_color(removeColor).child(`−${removed}`)));
 
       return column(
         v_flex()
@@ -3408,9 +3450,26 @@ export default class AgentChat extends View {
                   .when(changedFiles.length > 0, (el) =>
                     el
                       .child(svg("mods/agent-chat/icons/square-pen.svg").size(12).text_color(t.dim))
+                      // "Edited 3 files +42 −7": the turn's change at a glance.
+                      .child(
+                        h_flex()
+                          .flex_none()
+                          .items_center()
+                          .gap(6)
+                          .child(
+                            div()
+                              .text_size(11.5)
+                              .text_color(t.dim)
+                              .child(`Edited ${changedFiles.length} ${changedFiles.length === 1 ? "file" : "files"}`)
+                          )
+                          .child(counts(totals.added, totals.removed, 11.5))
+                      )
                       .children(
-                        changedFiles.slice(0, 5).map((f) =>
-                          div()
+                        changedFiles.slice(0, this.allFilesShown.has(block.ekey) ? changedFiles.length : 5).map((f) => {
+                          const change = changeByFile.get(f);
+                          return h_flex()
+                            .items_center()
+                            .gap(5)
                             .px(6)
                             .py(1.5)
                             .rounded(4)
@@ -3420,16 +3479,31 @@ export default class AgentChat extends View {
                             .font_family(monoFont)
                             .text_size(11)
                             .text_color(t.dim)
-                            .when(this.hasFileEditor, (el) =>
-                              el
-                                .cursor_pointer()
-                                .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                                .on_click((_e, cx) => {
-                                  cx.stop_propagation();
-                                  this.handleLinkClick(f, cx);
-                                })
-                            )
-                            .child(basename(f))
+                            .tooltip(`${f} · show diff`)
+                            .cursor_pointer()
+                            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                            .on_click((_e, cx) => {
+                              cx.stop_propagation();
+                              this.openFileDiff(block, f, change, cx);
+                            })
+                            .child(div().child(basename(f)))
+                            .when(Boolean(change), (el) => el.child(counts(change.added, change.removed, 10.5)));
+                        })
+                      )
+                      .when(changedFiles.length > 5 && !this.allFilesShown.has(block.ekey), (el) =>
+                        el.child(
+                          div()
+                            .id(`more-files-${block.ekey}`)
+                            .text_size(11)
+                            .text_color(t.dim)
+                            .cursor_pointer()
+                            .hover((s) => s.text_color(t.foreground))
+                            .on_click((_e, cx) => {
+                              cx.stop_propagation();
+                              this.allFilesShown.add(block.ekey);
+                              cx.notify();
+                            })
+                            .child(`+${changedFiles.length - 5} more`)
                         )
                       )
                   )
@@ -4338,6 +4412,172 @@ export default class AgentChat extends View {
                 svg("mods/agent-chat/icons/corner-up-right.svg").size(12).flex_none().text_color(t.accent)
               )
               .child(div().min_w(0).truncate().text_size(12.5).text_color(t.foreground).child(label))
+          )
+      );
+  }
+
+  /**
+   * Opens what the reply's turn did to `file` as a diff over the feed. An
+   * edit whose text was not recorded has no diff: the file opens instead.
+   * @param {object} block the reply whose chip was clicked
+   * @param {string} file
+   * @param {{added: number, removed: number}|undefined} change its counts
+   * @param {any} cx
+   */
+  openFileDiff(block, file, change, cx) {
+    let list = this.readingBlocks || this.blocks;
+    let index = list.findIndex((b) => b.ekey === block.ekey);
+    if (index < 0) {
+      list = this.blocks;
+      index = list.findIndex((b) => b.ekey === block.ekey);
+    }
+    const lines = fileDiff(turnTools(list, index), file);
+    if (lines.length === 0) {
+      this.handleLinkClick(file, cx);
+      return;
+    }
+    this.diffView = { file, lines, added: change?.added || 0, removed: change?.removed || 0 };
+    cx.notify();
+  }
+
+  /**
+   * The diff panel a changed-file chip opens (openFileDiff): the file, its
+   * counts, a button that opens the file itself, and the turn's lines, added
+   * in green and removed in red, with a gap between edits.
+   * @param {any} t theme
+   * @param {string} monoFont
+   */
+  renderDiffView(t, monoFont) {
+    const view = this.diffView;
+    const addColor = t.ansi2 || "#22c55e";
+    const removeColor = t.ansi1 || "#ef4444";
+    const MAX_LINES = 1500;
+    const shown = view.lines.slice(0, MAX_LINES);
+    const iconButton = (id, icon, tip, onClick) =>
+      h_flex()
+        .id(id)
+        .size(24)
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .rounded(6)
+        .cursor_pointer()
+        .hover((s) => s.bg(t.hover))
+        .tooltip(tip)
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          onClick(cx);
+        })
+        .child(svg(icon).size(13).text_color(t.dim));
+    const rows = shown.map((line, i) => {
+      if (line.kind === "@") {
+        return div().w_full().h(1).my(6).bg(t.border);
+      }
+      const tint = line.kind === "+" ? addColor : line.kind === "-" ? removeColor : null;
+      return h_flex()
+        .w_full()
+        .items_start()
+        .when(Boolean(tint), (el) => el.bg(withAlpha(tint, "1f")))
+        .child(
+          div()
+            .flex_none()
+            .w(18)
+            .pl(6)
+            .text_color(tint || t.dim)
+            .child(line.kind === " " ? "" : line.kind)
+        )
+        .child(
+          div()
+            .flex_1()
+            .min_w(0)
+            .pr(8)
+            .text_color(line.kind === " " ? t.dim : t.foreground)
+            .child(line.text || " ")
+        );
+    });
+    // The scrollbar wraps its element, so the position goes on a plain box around it.
+    return div()
+      .id("chat-diff-view")
+      .absolute()
+      .top(8)
+      .left(12)
+      .right(12)
+      .rounded(12)
+      .bg(t.raised || t.surface)
+      .border_1()
+      .border_color(t.border)
+      .overflow_hidden()
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .child(
+        v_flex()
+          .w_full()
+          .child(
+            h_flex()
+              .w_full()
+              .flex_none()
+              .items_center()
+              .gap(8)
+              .px(12)
+              .py(8)
+              .border_b_1()
+              .border_color(t.border)
+              .child(svg("mods/agent-chat/icons/square-pen.svg").size(12).text_color(t.dim))
+              .child(
+                div()
+                  .flex_1()
+                  .min_w(0)
+                  .truncate()
+                  .font_family(monoFont)
+                  .text_size(12)
+                  .text_color(t.foreground)
+                  .tooltip(view.file)
+                  .child(view.file)
+              )
+              .child(
+                h_flex()
+                  .flex_none()
+                  .gap(4)
+                  .font_family(monoFont)
+                  .text_size(11.5)
+                  .when(view.added > 0, (el) => el.child(div().text_color(addColor).child(`+${view.added}`)))
+                  .when(view.removed > 0, (el) => el.child(div().text_color(removeColor).child(`−${view.removed}`)))
+              )
+              .when(this.hasFileEditor, (el) =>
+                el.child(
+                  iconButton("chat-diff-open", "mods/agent-chat/icons/corner-up-right.svg", "Open file", (cx) =>
+                    this.handleLinkClick(view.file, cx)
+                  )
+                )
+              )
+              .child(
+                iconButton("chat-diff-close", "mods/agent-chat/icons/x.svg", "Close (Esc)", (cx) => {
+                  this.diffView = null;
+                  cx.notify();
+                })
+              )
+          )
+          .child(
+            v_flex()
+              .id(`chat-diff-lines-${view.file}`)
+              .w_full()
+              // As tall as its lines, up to the feed (less the header and margins).
+              .max_h(Math.max(120, (this._feedHeight > 0 ? this._feedHeight : 420) - 60))
+              .py(6)
+              .font_family(monoFont)
+              .text_size(11.5)
+              .line_height("18px")
+              .overflow_y_scrollbar()
+              .children(rows)
+              .when(view.lines.length > MAX_LINES, (el) =>
+                el.child(
+                  div()
+                    .px(12)
+                    .py(6)
+                    .text_size(11)
+                    .text_color(t.dim)
+                    .child(`${view.lines.length - MAX_LINES} more lines`)
+                )
+              )
           )
       );
   }

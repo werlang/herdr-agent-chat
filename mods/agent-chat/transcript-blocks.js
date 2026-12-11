@@ -1,5 +1,7 @@
 // Pure helper functions for formatting and structuring transcript data into chat blocks.
 
+import { summarizeChanges, merge as mergeChanges } from "./change-stats.js";
+
 /** Longest tool output kept per call; the rest is cut with a note. */
 export const MAX_DETAIL = 4000;
 
@@ -44,6 +46,7 @@ const READ_NAMES = new Set([
 /** Tool names categorized as file edit/write operations. */
 const EDIT_NAMES = new Set([
   "edit", "write", "create", "update", "multiedit", "notebookedit", "write_file", "edit_file",
+  "write_to_file",
   "replace_file_content", "multi_replace_file_content", "apply_patch", "patch"
 ]);
 
@@ -244,7 +247,9 @@ export function summarizeToolGroup(tools = []) {
     tool.action = action;
     const changed = tool.changedFiles || extractChangedFiles(tool.name, tool.input, tool.title);
     tool.changedFiles = changed;
-    for (const f of changed) allChangedFiles.add(f);
+    // A failed edit changed nothing, so the files the group lists leave it out.
+    const failed = tool.status === "error" || tool.status === "failed" || tool.hasFailure;
+    if (!failed) for (const f of changed) allChangedFiles.add(f);
 
     const group = groups.get(action);
     if (group) group.push(tool);
@@ -686,6 +691,7 @@ function buildToolGroup(tools, { workedLabel = false, thoughts = [], workedMs: w
     activity: workedLabel && tools.length > 0 ? groupSummary.summary : "",
     summaryKind: tools.length > 0 ? groupSummary.summaryKind : "thought",
     hasFailure: groupSummary.hasFailure,
+    changes: summarizeChanges(tools),
     changedFiles: groupSummary.changedFiles,
     status:
       tools.some((x) => x.status === "running") || thoughtBlocks.some((x) => x.status === "running")
@@ -731,7 +737,11 @@ function itemsToBlocksByTurn(items, agentWorking) {
       out.push(group);
       const firstReply = texts.findIndex((x) => x.type === "assistant");
       if (group.changedFiles?.length > 0 && firstReply >= 0) {
-        texts[firstReply] = { ...texts[firstReply], changedFiles: [...new Set(group.changedFiles)] };
+        texts[firstReply] = {
+          ...texts[firstReply],
+          changedFiles: [...new Set(group.changedFiles)],
+          changes: group.changes,
+        };
       }
     }
     for (const text of texts) out.push({ ...text });
@@ -838,7 +848,24 @@ export function itemsToBlocks(items, agentWorking) {
   // A run of consecutive thoughts and tool calls: one section, so the feed
   // does not alternate "Thought", "Read", "Thought", "Bash"... line by line.
   let run = [];
+  // What the current turn (since the last prompt) changed, shown under its
+  // last reply: one summary per turn, as in OpenCode's grouping.
   let lastChangedFiles = [];
+  let lastChanges = [];
+  let lastReply = -1;
+
+  const finishTurn = () => {
+    if (lastReply >= 0 && lastChangedFiles.length > 0) {
+      out[lastReply] = {
+        ...out[lastReply],
+        changedFiles: [...new Set(lastChangedFiles)],
+        changes: mergeChanges(lastChanges),
+      };
+    }
+    lastChangedFiles = [];
+    lastChanges = [];
+    lastReply = -1;
+  };
 
   const flush = () => {
     const tools = run.filter((x) => x.type === "tool");
@@ -852,14 +879,17 @@ export function itemsToBlocks(items, agentWorking) {
       single.action = single.action || classified.action;
       single.changedFiles = single.changedFiles?.length ? single.changedFiles : classified.changedFiles;
       single.hasFailure = single.status === "error" || single.status === "failed";
-      if (single.changedFiles?.length > 0) {
+      // A failed edit changed nothing: it stays out of the turn's summary.
+      if (single.changedFiles?.length > 0 && !single.hasFailure) {
         lastChangedFiles.push(...single.changedFiles);
+        lastChanges.push(...summarizeChanges([single]));
       }
       out.push(single);
     } else {
       const group = buildToolGroup(tools, { thoughts });
       if (group.changedFiles?.length > 0) {
         lastChangedFiles.push(...group.changedFiles);
+        lastChanges.push(...group.changes);
       }
       out.push(group);
     }
@@ -873,16 +903,13 @@ export function itemsToBlocks(items, agentWorking) {
     } else {
       flush();
       const block = { ...it };
-      if (block.type === "assistant" && lastChangedFiles.length > 0) {
-        block.changedFiles = [...new Set(lastChangedFiles)];
-        lastChangedFiles = [];
-      } else if (block.type === "user") {
-        lastChangedFiles = [];
-      }
+      if (block.type === "user") finishTurn();
+      if (block.type === "assistant") lastReply = out.length;
       out.push(block);
     }
   }
   flush();
+  finishTurn();
   return collapseConsecutiveNotices(out);
 }
 
