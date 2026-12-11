@@ -16,6 +16,8 @@ import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, TextView } 
 import {
   hc,
   exec,
+  nextCommand,
+  writeTextFile,
   run,
   props,
   theme,
@@ -591,6 +593,11 @@ export default class AgentChat extends View {
     // conversation that uses every element, with no agent behind it. See
     // demo-blocks.js.
     this.demo = p?.demo ? String(p.demo) : null;
+    // `props.probe` (inspection): `agent-chat.up` / `agent-chat.down` scroll
+    // the feed by 300px (`up3`: 900px), `agent-chat.top` pages to the start,
+    // and every command writes what the sticky pill and the prompt rail show
+    // to /tmp/agent-chat-probe.json.
+    if (p?.probe) this.startProbe(cx);
     if (this.demo) {
       this.terminal = "demo";
       this.followFocused = false;
@@ -830,6 +837,9 @@ export default class AgentChat extends View {
    */
   isShown() {
     const windowActive = window()?.active ?? false;
+    // The probe tab sits away from its terminal's pane, and is driven while
+    // another app may be in front: it always reads.
+    if (this._probeOn) return true;
     if (this.layoutBlock) return windowActive && isLayoutBlockShown(layout(), this.layoutBlock);
     const { shown, paneId } = resolvePaneVisibility({
       paneId: this._paneId,
@@ -1489,6 +1499,56 @@ export default class AgentChat extends View {
     this._drawnStatus = this.status;
     this.saveScrollState();
     cx.notify();
+  }
+
+  /**
+   * The inspection probe (`props.probe`): scrolls on commands and records the
+   * sticky pill and prompt rail state the last render computed.
+   * @param {any} cx
+   */
+  startProbe(cx) {
+    this._probeOn = true;
+    const out = "/tmp/agent-chat-probe.json";
+    let written = null;
+    cx.spawn(async (cx) => {
+      try {
+        written = await readTextFile(out);
+      } catch (_e) {}
+      for (;;) {
+        const command = await nextCommand();
+        if (command === "up") this.scrollFeedBy(300, cx);
+        else if (command === "up3") this.scrollFeedBy(900, cx);
+        else if (command === "down") this.scrollFeedBy(-300, cx);
+        else if (command === "top") {
+          if (!this.readingBlocks) this.startReading(cx);
+          while (this.readingStart > 0) this.loadEarlier(cx);
+          const { maxScroll } = this.currentFeedLayout();
+          this.scrollY = 0;
+          this.scrollFromBottom = maxScroll;
+        }
+        cx.notify();
+        // Two frames: one to lay out the scroll, one with measured rows.
+        await new Promise((resolve) => cx.timer.after(400, resolve));
+        // writeTextFile replaces only the text it is told is there.
+        const reader = {
+          app: agentApp(findAgent(this.terminal)),
+          kind: this.transcript?.constructor?.name || null,
+          path: this.transcript?.path || null,
+          lines: this.transcript?.lines ?? null,
+          feedSource: this._feedSource || null,
+          shown: this._shown,
+          windowActive: window()?.active ?? null,
+          updating: Boolean(this._updating),
+          blocks: this.blocks.length,
+          terminal: this.terminal,
+        };
+        const text = JSON.stringify({ command, ...this._probe, reader }, null, 2);
+        try {
+          await writeTextFile(out, text, written);
+          written = text;
+        } catch (_e) {}
+      }
+    });
   }
 
   /**
