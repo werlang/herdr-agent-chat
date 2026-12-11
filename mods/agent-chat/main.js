@@ -91,6 +91,7 @@ import { attachOpenCodeSession, openCodeModelRef } from "./opencode-attach.js";
 import { runSessionCommand, sessionCommands } from "./session-commands.js";
 import { AntigravityTranscript } from "./antigravity-transcript.js";
 import { CopilotTranscript } from "./copilot-transcript.js";
+import { remapByEkey, renameRows, shiftedEkeys } from "./frozen-keys.js";
 
 /** Width of the reading column, in px. */
 const COLUMN = 760;
@@ -1351,6 +1352,30 @@ export default class AgentChat extends View {
   }
 
   /**
+   * Puts older rows, just loaded into the history, above the frozen window.
+   * Loading them renumbered every later row (frozen-keys.js), so the frozen
+   * rows and what is kept by their key (measured heights, expanded rows, the
+   * copied and hovered marks) take their new keys first.
+   * @param {Array<object>} added the new rows, in the history's numbering
+   */
+  prependToReading(added) {
+    const rename = shiftedEkeys(this.readingBlocks, added);
+    this._keyEpoch = (this._keyEpoch || 0) + 1;
+    if (rename.size > 0) {
+      const frozenKeys = new Set(this.readingBlocks.map((b) => b.ekey));
+      const remapSet = (set) => new Set(remapByEkey(new Map([...set].map((k) => [k, true])), rename, frozenKeys).keys());
+      renameRows(this.readingBlocks, rename);
+      this._feedRowHeights = remapByEkey(this._feedRowHeights, rename, frozenKeys);
+      this.expanded = remapSet(this.expanded);
+      this.allFilesShown = remapSet(this.allFilesShown);
+      if (this.copiedKey) this.copiedKey = rename.get(this.copiedKey) ?? this.copiedKey;
+      if (this.railHover) this.railHover = rename.get(this.railHover) ?? this.railHover;
+    }
+    this.readingBlocks = cloneBlocks(added).concat(this.readingBlocks);
+    this.readingStart = 0;
+  }
+
+  /**
    * Adds one batch of older turns above the current window. `beginPrependAnchor`
    * captures the current rendered height so `onContentResize` locks the reading position.
    * @param {any} cx
@@ -1494,9 +1519,7 @@ export default class AgentChat extends View {
           this.historyCache.set(terminal, keyed);
           this.setBlocks(keyed);
           if (this.readingBlocks) {
-            const older = cloneBlocks(keyed.slice(0, addedCount));
-            this.readingBlocks = older.concat(this.readingBlocks);
-            this.readingStart = 0;
+            this.prependToReading(keyed.slice(0, addedCount));
           } else {
             this.windowStart = 0;
           }
@@ -1549,9 +1572,7 @@ export default class AgentChat extends View {
           this.historyCache.set(terminal, keyed);
           this.setBlocks(keyed);
           if (this.readingBlocks && addedCount > 0) {
-            const older = cloneBlocks(keyed.slice(0, addedCount));
-            this.readingBlocks = older.concat(this.readingBlocks);
-            this.readingStart = 0;
+            this.prependToReading(keyed.slice(0, addedCount));
           }
           this._blockKeys = keyed.map((b) => b.key).join(",");
           this._signature = `${this.status}|${this._blockKeys}`;
@@ -3956,7 +3977,10 @@ export default class AgentChat extends View {
   feedRow(block, t, monoFont) {
     if (block.type === "spacer") return this.renderRow(block, t, monoFont);
     return div()
-      .id(`feed-row-${this._switchGen}-${block.ekey}`)
+      // The epoch changes when rows are renumbered (prependToReading): a row
+      // must not inherit another row's element, whose size GPUI reports only
+      // when it changes, or the row is never measured.
+      .id(`feed-row-${this._switchGen}-${this._keyEpoch || 0}-${block.ekey}`)
       .w_full()
       .on_size_change(this.observeFeedRow(block.ekey))
       .on_click((_e, cx) => this.onFeedItemClick(block.key, cx))
