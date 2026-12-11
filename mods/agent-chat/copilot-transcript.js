@@ -22,9 +22,8 @@ import {
   stripHarnessXml,
 } from "./transcript-blocks.js";
 import {
-  INITIAL_TAIL_LINES,
   EARLIER_BATCH_LINES,
-  readJsonlTail,
+  followJsonl,
   readJsonlRange,
 } from "./jsonl-tail.js";
 
@@ -244,6 +243,8 @@ export class CopilotTranscript {
     this.path = null;
     this.sessionId = null;
     this.lines = 0;
+    this.offset = 0;
+    this.changed = true;
     this.items = [];
     this.tools = new Map();
     this.model = null;
@@ -269,6 +270,8 @@ export class CopilotTranscript {
     this.path = null;
     this.sessionId = null;
     this.lines = 0;
+    this.offset = 0;
+    this.changed = true;
     this.startLine = 1;
     this.hasEarlier = false;
     this.rawLines = [];
@@ -359,7 +362,6 @@ export class CopilotTranscript {
       this._blocks = [];
       return { blocks: this._blocks, changed };
     }
-    let lines;
     if (this.lines === 0) {
       if (!(await this.eventsExist(path))) {
         const changed = this._blocks === null || this._blocks.length > 0 || agentWorking !== this._working;
@@ -367,20 +369,9 @@ export class CopilotTranscript {
         this._blocks = [];
         return { blocks: this._blocks, changed };
       }
-      const tail = await readJsonlTail(path, INITIAL_TAIL_LINES, this.machine);
-      if (!tail) return null;
-      this.lines = tail.totalLines;
-      this.startLine = tail.startLine;
-      this.hasEarlier = tail.hasEarlier;
-      lines = tail.lines;
-    } else {
-      const res = await exec("tail", ["-n", `+${this.lines + 1}`, path], this.machine ? { on: this.machine } : undefined);
-      if (res.code !== 0) return null;
-      const end = res.stdout.lastIndexOf("\n");
-      const complete = end >= 0 ? res.stdout.slice(0, end) : "";
-      lines = complete ? complete.split("\n") : [];
-      this.lines += lines.length;
     }
+    const lines = await followJsonl(this, path);
+    if (!lines) return null;
     for (const line of lines) {
       this.rawLines.push(line);
       if (!line) continue;

@@ -1,6 +1,5 @@
 // Reads a Codex CLI session from its JSONL rollout transcript under ~/.codex/sessions.
 import { hc, exec, home, readTextFile, terminals } from "herdr";
-import * as fs from "fs/promises";
 import {
   textOf,
   clip,
@@ -11,9 +10,8 @@ import {
   stripHarnessXml,
 } from "./transcript-blocks.js";
 import {
-  INITIAL_TAIL_LINES,
   EARLIER_BATCH_LINES,
-  readJsonlTail,
+  followJsonl,
   readJsonlRange,
 } from "./jsonl-tail.js";
 
@@ -172,8 +170,8 @@ export function ingestCodexEntry(state, entry) {
       changedFiles: classified.changedFiles,
       title: paths.length ? `apply_patch · ${paths[0].split("/").pop()}` : "apply_patch",
       detail: clip(item.diff || item.output || ""),
-      status: "done",
-      hasFailure: false,
+      status: failed ? "error" : "done",
+      hasFailure: failed,
     });
     return;
   }
@@ -304,6 +302,8 @@ export class CodexTranscript {
     this.path = null;
     this.sessionId = null;
     this.lines = 0;
+    this.offset = 0;
+    this.changed = true;
     this.items = [];
     this.tools = new Map();
     this.model = null;
@@ -311,7 +311,6 @@ export class CodexTranscript {
     this.miss = 0;
     this.pid = null;
     this.pidAt = 0;
-    this.size = 0;
     this.startLine = 1;
     this.hasEarlier = false;
     this.rawLines = [];
@@ -343,6 +342,8 @@ export class CodexTranscript {
   reset() {
     this.path = null;
     this.lines = 0;
+    this.offset = 0;
+    this.changed = true;
     this.startLine = 1;
     this.hasEarlier = false;
     this.rawLines = [];
@@ -350,7 +351,6 @@ export class CodexTranscript {
     this.tools = new Map();
     this.model = null;
     this.effort = null;
-    this.size = 0;
     this._blocks = null;
     this._working = null;
   }
@@ -409,31 +409,8 @@ export class CodexTranscript {
       this._blocks = [];
       return { blocks: this._blocks, changed };
     }
-    let stat = null;
-    if (!this.machine) {
-      try {
-        stat = await fs.stat(path);
-      } catch (_e) {}
-    }
-    let lines;
-    if (this.lines === 0) {
-      const tail = await readJsonlTail(path, INITIAL_TAIL_LINES, this.machine);
-      if (!tail) return null;
-      this.lines = tail.totalLines;
-      this.startLine = tail.startLine;
-      this.hasEarlier = tail.hasEarlier;
-      lines = tail.lines;
-    } else if (stat && stat.size === this.size) {
-      lines = [];
-    } else {
-      const res = await exec("tail", ["-n", `+${this.lines + 1}`, path], this.machine ? { on: this.machine } : undefined);
-      if (res.code !== 0) return null;
-      const end = res.stdout.lastIndexOf("\n");
-      const complete = end >= 0 ? res.stdout.slice(0, end) : "";
-      lines = complete ? complete.split("\n") : [];
-      this.lines += lines.length;
-    }
-    if (stat) this.size = stat.size;
+    const lines = await followJsonl(this, path);
+    if (!lines) return null;
     for (const line of lines) {
       this.rawLines.push(line);
       if (!line) continue;

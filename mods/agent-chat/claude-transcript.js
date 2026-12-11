@@ -4,14 +4,14 @@
 //
 // Mapping: terminal → foreground pid (`hc get`) → ~/.claude/sessions/<pid>.json
 // (sessionId, cwd) → ~/.claude/projects/<cwd with non-alphanumerics as "-">/<sessionId>.jsonl.
-// The first read loads the whole file; later reads take only the lines appended
-// since (`tail -n +N`), so a poll costs one small process even for long sessions.
+// The first read takes the file's tail; later reads take only the bytes appended
+// since (`followJsonl`), so a poll costs one small process even for long sessions,
+// and none while a folder watch reports the file unchanged.
 import { hc, exec, home, readTextFile, terminals } from "herdr";
 import * as fs from "fs/promises";
 import {
-  INITIAL_TAIL_LINES,
   EARLIER_BATCH_LINES,
-  readJsonlTail,
+  followJsonl,
   readJsonlRange,
 } from "./jsonl-tail.js";
 import {
@@ -74,6 +74,8 @@ export class ClaudeTranscript {
     this.path = null;
     this.sessionId = null;
     this.lines = 0;
+    this.offset = 0;
+    this.changed = true;
     this.items = [];
     this.tools = new Map();
     this.lastMessageId = null;
@@ -81,7 +83,6 @@ export class ClaudeTranscript {
     this.miss = null;
     this.pid = null;
     this.pidAt = 0;
-    this.size = 0;
     this.startLine = 1;
     this.hasEarlier = false;
     this.rawLines = [];
@@ -185,12 +186,13 @@ export class ClaudeTranscript {
   reset() {
     this.path = null;
     this.lines = 0;
+    this.offset = 0;
+    this.changed = true;
     this.items = [];
     this.tools = new Map();
     this.lastMessageId = null;
     this.queuedPrompts = new Set();
     this.miss = null;
-    this.size = 0;
     this.startLine = 1;
     this.hasEarlier = false;
     this.rawLines = [];
@@ -215,32 +217,8 @@ export class ClaudeTranscript {
       this._blocks = [];
       return { blocks: this._blocks, changed };
     }
-    let stat = null;
-    if (!this.machine) {
-      try {
-        stat = await fs.stat(path);
-      } catch (_e) {}
-    }
-    let lines;
-    if (this.lines === 0) {
-      const tail = await readJsonlTail(path, INITIAL_TAIL_LINES, this.machine);
-      if (!tail) return null;
-      this.lines = tail.totalLines;
-      this.startLine = tail.startLine;
-      this.hasEarlier = tail.hasEarlier;
-      lines = tail.lines;
-    } else if (stat && stat.size === this.size) {
-      // Nothing was appended; skip the `tail` process entirely.
-      lines = [];
-    } else {
-      const res = await exec("tail", ["-n", `+${this.lines + 1}`, path], this.machine ? { on: this.machine } : undefined);
-      if (res.code !== 0) return null;
-      const end = res.stdout.lastIndexOf("\n");
-      const complete = end >= 0 ? res.stdout.slice(0, end) : "";
-      lines = complete ? complete.split("\n") : [];
-      this.lines += lines.length;
-    }
-    if (stat) this.size = stat.size;
+    const lines = await followJsonl(this, path);
+    if (!lines) return null;
     for (const line of lines) {
       this.rawLines.push(line);
       if (!line) continue;

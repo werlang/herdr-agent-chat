@@ -36,6 +36,7 @@ import {
   setShared,
   appHome,
   readTextFile,
+  watchFolder,
 } from "herdr";
 import {
   parseConversation,
@@ -837,6 +838,9 @@ export default class AgentChat extends View {
       // Drop the working spinner while hidden: it is a native animation, so
       // leaving it on keeps the window painting for a pane nobody sees.
       cx.notify();
+      // Watches are shared by every mod (64 at once): a hidden chat gives its
+      // slot back, and the next read once shown watches again.
+      if (!shown) this.syncTranscriptWatch(cx, null);
     }
     if (!shown) return;
 
@@ -947,6 +951,62 @@ export default class AgentChat extends View {
   }
 
   /**
+   * Keeps a folder watch on the current local JSONL transcript's folder. A
+   * change there refreshes the chat at once instead of on the next poll, and
+   * while the watch is quiet the reader skips its file read (followJsonl).
+   * Remote transcripts, OpenCode's database and readers without a byte offset
+   * keep polling. A watch that cannot start (Herdr allows 64 at once) leaves
+   * the reader polling as before. Any change in the folder counts: Herdr
+   * reports canonical paths, which differ from the reader's when part of the
+   * path is a symlink, and a read with nothing new is cheap.
+   * @param {any} cx
+   * @param {object|null} [reader] the transcript to follow; null releases the watch
+   */
+  syncTranscriptWatch(cx, reader = this.transcript) {
+    // A hidden chat holds no watch (a read that started while shown may end
+    // after the pane was hidden).
+    if (!this._shown) reader = null;
+    const path = reader?.path;
+    const dir =
+      path && !reader.machine && typeof reader.offset === "number" ? path.slice(0, path.lastIndexOf("/")) : null;
+    const current = this._watch;
+    if (current && current.dir === dir && current.reader === reader) return;
+    if (current) {
+      current.reader.watched = false;
+      this._watch = null;
+      current.handle?.cancel();
+    }
+    if (!dir || checking()) return;
+    const watch = { dir, reader, handle: null };
+    this._watch = watch;
+    cx.spawn(async (cx) => {
+      while (this._watch === watch) {
+        let paths;
+        try {
+          watch.handle = watchFolder(dir);
+          // Events before this watch started were not seen: read once.
+          reader.changed = true;
+          reader.watched = true;
+          paths = await watch.handle;
+        } catch (_e) {
+          break;
+        }
+        if (this._watch !== watch) break;
+        // [] is a cancel or a reclaimed watch: start it again, after a pause
+        // so a watch that keeps ending at once cannot spin.
+        if (paths.length === 0) {
+          await new Promise((resolve) => cx.timer.after(1000, resolve));
+          continue;
+        }
+        reader.changed = true;
+        if (this._shown && reader === this.transcript) this.update(cx);
+      }
+      reader.watched = false;
+      if (this._watch === watch) this._watch = null;
+    });
+  }
+
+  /**
    * Reads the agent's session store and polls the visible terminal for interactive prompts.
    * @param {any} cx
    * @param {number} [gen]
@@ -963,7 +1023,10 @@ export default class AgentChat extends View {
       agy: AntigravityTranscript,
       copilot: CopilotTranscript,
     }[agentApp(live)];
-    if (!Reader) return false;
+    if (!Reader) {
+      this.syncTranscriptWatch(cx, null);
+      return false;
+    }
     if (!(this.transcript instanceof Reader) || this.transcript.terminal !== this.terminal) {
       const previous = this.transcript;
       const cached = this.transcriptCache.get(this.terminal);
@@ -978,6 +1041,7 @@ export default class AgentChat extends View {
     }
     let result = await this.transcript.refresh((live?.status || "idle") === "working");
     if (gen !== undefined && gen !== this._generation) return true;
+    this.syncTranscriptWatch(cx);
     const ownsFeed = this._feedSource === `transcript:${this.terminal}`;
     if (!result && !ownsFeed) return false;
 
