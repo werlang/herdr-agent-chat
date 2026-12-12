@@ -700,6 +700,7 @@ export default class AgentChat extends View {
     if (checking()) return;
 
     this.primeScreenModel(cx);
+    if (!this.demo && !p?.probe) this.listenForFileContext(cx);
 
     // `props.open` ("model" | "models" | "agent" | "session" | "diff" | "context")
     // starts with that picker open, so it can be looked at without a click.
@@ -1620,6 +1621,10 @@ export default class AgentChat extends View {
       } catch (_e) {}
       for (;;) {
         const command = await nextCommand();
+        if (command === "file-context") {
+          this.takeFileContextRequest(cx);
+          continue;
+        }
         if (command === "up") this.scrollFeedBy(300, cx);
         else if (command === "up3") this.scrollFeedBy(900, cx);
         else if (command === "down") this.scrollFeedBy(-300, cx);
@@ -3058,6 +3063,56 @@ export default class AgentChat extends View {
     if (!text) return;
     this.draftContext = [...this.draftContext, text];
     this.contextMenu = null;
+    this.input.focus();
+    cx.notify();
+  }
+
+  /** Receives the Explorer's menu action in an on-screen chat copy. */
+  listenForFileContext(cx) {
+    cx.spawn(async (cx) => {
+      for (;;) {
+        if (await nextCommand() === "file-context") this.takeFileContextRequest(cx);
+      }
+    });
+  }
+
+  /** Claims a menu request once, even if multiple chat copies are visible. */
+  takeFileContextRequest(cx) {
+    if (!this.terminal || this.demo || !this.isShown()) return;
+    const request = shared("agent-chat.file-context");
+    if (!request || Date.now() - request.time > 3000 || request.tab !== focused()?.tab) return;
+    if (request.on !== terminalMachine(this.terminal)) {
+      this.flashNotice("This file is on another machine", cx);
+      cx.notify();
+      return;
+    }
+    setShared("agent-chat.file-context", null);
+    this.stageFileReferences([request.path], request.on, cx);
+  }
+
+  /** Accepts an Explorer release only when this pane received that same release. */
+  takeExplorerDrop(event, cx) {
+    const drop = shared("agent-chat.explorer-drop");
+    const position = event.position;
+    if (!drop || Date.now() - drop.time > 250 || drop.x !== position.x || drop.y !== position.y) return;
+    setShared("agent-chat.explorer-drop", null);
+    cx.stop_propagation();
+    this.stageFileReferences([drop.path], drop.on, cx);
+  }
+
+  /** Adds the path as context for the agent to open on its own machine. */
+  stageFileReferences(paths, on, cx) {
+    if (this.demo || !this.terminal) return;
+    if (on !== terminalMachine(this.terminal)) {
+      this.flashNotice("This file is on another machine", cx);
+      cx.notify();
+      return;
+    }
+    const files = [...new Set(paths)].filter((path) =>
+      typeof path === "string" && /^(?:\/|[a-z]:[\\/]|\\\\)/i.test(path) && !path.includes("\0") &&
+      !this.draftContext.some((entry) => entry?.path === path && entry.on === on)
+    );
+    this.draftContext = [...this.draftContext, ...files.map((path) => ({ path, on }))];
     this.input.focus();
     cx.notify();
   }
@@ -7315,6 +7370,12 @@ export default class AgentChat extends View {
       })
       .on_action("agent-chat.scroll-bottom", (_e, cx) => this.returnToLive(cx))
       .on_key_down((event, cx) => this.handleKeyDown(event, cx))
+      .when(!this.demo, (el) => el
+        .on_mouse_up("left", (event, cx) => this.takeExplorerDrop(event, cx))
+        .on_drop((event, cx) => {
+          cx.stop_propagation();
+          this.stageFileReferences(event.paths, null, cx);
+        }))
       // Any press outside the menu closes it; the menu stops its own presses,
       // and a right-click on a row opens the next menu before this runs.
       .on_mouse_down("left", (_e, cx) => this.closeContextMenu(cx))
