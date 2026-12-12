@@ -1013,19 +1013,30 @@ const HARNESS_TAG_RE = new RegExp(
   "gi"
 );
 
+// The composer appends bare context blocks on their own lines after the request.
+const COMPOSER_CONTEXT_SUFFIX = /((?:\n\n<context>\n(?:(?!<\/context>)[^\n]*\n)*<\/context>)+)(\s*(?:<\/(?:hc|USER_REQUEST|pasted_content)\b[^>]*>\s*)*)$/;
+
 /**
- * Removes injected harness XML blocks from user text while preserving actual user content.
+ * Removes injected harness XML and keeps excerpts appended by the composer.
  * @param {string} raw
  * @returns {string}
  */
 export function stripHarnessXml(raw) {
   if (typeof raw !== "string") return "";
-  let text = raw.replace(HARNESS_TAG_RE, "");
+  const appended = COMPOSER_CONTEXT_SUFFIX.exec(raw);
+  // Keep the excerpt out of cleanup so quoted harness tags and whitespace survive.
+  let text = appended ? raw.slice(0, appended.index) + appended[2] : raw;
+  text = text.replace(HARNESS_TAG_RE, "");
   // Claude Code records long pastes inside `<pasted_content id="…">`; keep only what was pasted.
   text = text.replace(/<\/?pasted_content\b[^>]*>/gi, "");
   const userReq = text.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i);
   if (userReq) text = userReq[1];
-  return text.replace(/\n{3,}/g, "\n\n").trim();
+  text = text.replace(/\n{3,}/g, "\n\n").trim();
+  if (!appended || !text) return text;
+  const wrapped = unwrapHc(text);
+  if (!wrapped) return text + appended[1];
+  if (!wrapped.text) return "";
+  return text.slice(0, -"</hc>".length).trimEnd() + appended[1] + "</hc>";
 }
 
 /**

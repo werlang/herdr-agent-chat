@@ -38,6 +38,7 @@ const { parseConversation, screenAwaitsChoice } = await import("../mods/agent-ch
 const { claudeUserText, ClaudeTranscript } = await import("../mods/agent-chat/claude-transcript.js");
 const { ingestCodexEntry } = await import("../mods/agent-chat/codex-transcript.js");
 const { ingestAntigravityEntry } = await import("../mods/agent-chat/antigravity-transcript.js");
+const { acknowledgePendingMessages, submittedPrompt } = await import("../mods/agent-chat/pending-message.js");
 
 test("terminalMachine and terminalLocalAddress split remote addresses", () => {
   assert.equal(terminalMachine("rpi5/t16r"), "rpi5");
@@ -80,6 +81,47 @@ test("stripHarnessXml removes injected harness tags and unwraps USER_REQUEST", (
     "<system-reminder>do not show</system-reminder>",
   ].join("\n");
   assert.equal(stripHarnessXml(raw), "Fix the bug");
+});
+
+test("Codex acknowledges a user message with context as a single send", () => {
+  const text = "do nohing. just testing\n\n<context>\neção já está sincronizada c\n</context>";
+  const pending = { expected: submittedPrompt(text) };
+  const state = { items: [] };
+  ingestCodexEntry(state, {
+    type: "event_msg",
+    payload: {
+      type: "item_completed",
+      item: { type: "UserMessage", content: [{ type: "text", text }] },
+    },
+  });
+  assert.deepEqual(state.items, [{ type: "user", text }]);
+  assert.deepEqual(acknowledgePendingMessages([pending], state.items), []);
+});
+
+test("transcript cleanup preserves appended excerpts inside a harness wrapper", () => {
+  const text = [
+    "Explain this.",
+    "",
+    "<context>",
+    "<system-reminder>quoted literally</system-reminder>",
+    "",
+    "",
+    "end",
+    "</context>",
+    "",
+    "<context>",
+    "another excerpt",
+    "</context>",
+  ].join("\n");
+  assert.equal(
+    stripHarnessXml(`<context type="metadata">injected</context>\n<USER_REQUEST>\n${text}\n</USER_REQUEST>`),
+    text,
+  );
+  assert.equal(
+    stripHarnessXml(`<hc from="t12">${text}</hc>`),
+    `<hc from="t12">${text}</hc>`,
+  );
+  assert.equal(stripHarnessXml("<context>\nharness only\n</context>\nHello"), "Hello");
 });
 
 test("screenModel reads Codex, Claude, and OpenCode footers", () => {

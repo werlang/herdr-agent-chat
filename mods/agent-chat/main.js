@@ -112,9 +112,14 @@ import { nextRevealLength, revealStart, REVEAL_STEP_MS } from "./paced-reveal.js
 import { currentPromptKey, promptOutline } from "./prompt-outline.js";
 import { remapByEkey, renameRows, shiftedEkeys } from "./frozen-keys.js";
 import { changeTotals, fileDiff, turnTools } from "./change-stats.js";
+import { agentReference } from "./agent-reference.js";
 
 /** Width of the reading column, in px. */
 const COLUMN = 760;
+
+/** The right-click menu's width and rough height, for placing it inside a row. */
+const CONTEXT_MENU_WIDTH = 280;
+const CONTEXT_MENU_HEIGHT = 76;
 
 /** Turns kept in the initial batch, and added per lazy-load batch. */
 const FEED_WINDOW = 8;
@@ -530,6 +535,15 @@ export default class AgentChat extends View {
     /** When an outside press closed a menu; its trigger's click must not reopen it. */
     this._menuDismissedAt = 0;
     this.sessionMenuOpen = false;
+    /**
+     * The right-click menu's target, anchored at the click inside its row (or
+     * code block), including the excerpt captured when it opened.
+     */
+    this.contextMenu = null;
+    /** Last settled text selection in the feed (`{text, path}`), or null. */
+    this.feedSelection = null;
+    /** Context excerpts staged alongside the editable draft. */
+    this.draftContext = [];
     /** The prompt rail's line under the pointer (renderPromptRail), by ekey. */
     this.railHover = null;
     /** The diff a changed-file chip opened over the feed (renderDiffView), or null. */
@@ -687,8 +701,8 @@ export default class AgentChat extends View {
 
     this.primeScreenModel(cx);
 
-    // `props.open` ("model" | "models" | "agent" | "session" | "diff") starts
-    // with that picker open, so it can be looked at without a click.
+    // `props.open` ("model" | "models" | "agent" | "session" | "diff" | "context")
+    // starts with that picker open, so it can be looked at without a click.
     if (p?.open === "model" || p?.open === "models") {
       this.modelMenuOpen = true;
       this.modelListOpen = p.open === "models";
@@ -698,6 +712,19 @@ export default class AgentChat extends View {
       this.pickerOpen = true;
     } else if (p?.open === "session") {
       this.sessionMenuOpen = true;
+    } else if (p?.open === "context") {
+      const block = [...this.blocks].reverse().find((b) => b.type === "assistant") ?? this.blocks[0];
+      if (block) {
+        this.contextMenu = {
+          owner: `row-${block.ekey}`,
+          key: block.key,
+          ekey: block.ekey,
+          text: this.blockContextText(block),
+          anchor: "feed",
+          x: 140,
+          y: 120,
+        };
+      }
     } else if (p?.open === "diff") {
       // The first changed file of the last reply that has one.
       const reply = [...this.blocks].reverse().find((b) => b.type === "assistant" && b.changedFiles?.length);
@@ -816,6 +843,8 @@ export default class AgentChat extends View {
     this._generation++;
     this._switchGen++;
     this.diffView = null;
+    this.contextMenu = null;
+    this.feedSelection = null;
     this._feedRowHeights.clear();
     this._updating = false;
     this._contentHeight = 0;
@@ -1991,7 +2020,10 @@ export default class AgentChat extends View {
    */
   handleKeyDown(event, cx) {
     const key = String(event?.keystroke || event?.key || "").toLowerCase();
-    if (key === "escape" && this.diffView) {
+    if (key === "escape" && this.contextMenu) {
+      this.closeContextMenu(cx);
+      cx.stop_propagation?.();
+    } else if (key === "escape" && this.diffView) {
       this.diffView = null;
       cx.notify();
       cx.stop_propagation?.();
@@ -2029,6 +2061,7 @@ export default class AgentChat extends View {
           ? e.delta_lines.y * 24
           : 0;
     if (!dy) return;
+    if (this.contextMenu) this.closeContextMenu(cx);
     this.scrollFeedBy(dy, cx);
   }
 
@@ -2186,7 +2219,7 @@ export default class AgentChat extends View {
   }
 
   /** Transfers the draft's files to the agent's machine and submits the message. */
-  async sendAttachmentsToTerminal(text, terminal, cx, attachments, onSubmit) {
+  async sendAttachmentsToTerminal(text, terminal, cx, attachments, onSubmit, contextSuffix) {
     if (findAgent(terminal)?.status === "blocked" || (this.status === "blocked" && terminal === this.terminal)) {
       throw new Error("Answer the agent's prompt before sending attachments");
     }
@@ -2195,6 +2228,7 @@ export default class AgentChat extends View {
     try {
       await deliverMessage({
         text,
+        contextSuffix,
         attachments,
         onSubmit,
         put: async (n) => {
@@ -2230,6 +2264,7 @@ export default class AgentChat extends View {
     cx = null,
     attachments = this.attachments,
     pending = null,
+    contextSuffix = "",
   } = {}) {
     let force = reply && terminal === this.terminal && this.status === "blocked";
     if (reply && !force && findAgent(terminal)?.status === "blocked") {
@@ -2251,12 +2286,13 @@ export default class AgentChat extends View {
       try {
         await this.sendAttachmentsToTerminal(text, terminal, cx, attachments, (prompt) => {
           if (pending) pending.expected = submittedPrompt(prompt);
-        });
+        }, contextSuffix);
       } finally {
         this._sendingAttachments = false;
       }
       return;
     }
+    text += contextSuffix;
     const machine = terminalMachine(terminal);
     const localAddr = terminalLocalAddress(terminal);
     const args = ["send", ...(force ? ["--force"] : []), "--", localAddr, text];
@@ -2356,9 +2392,11 @@ export default class AgentChat extends View {
     const message = {
       id,
       text,
+      context: this.draftContext,
       attachments: attachments.map((file) => ({ ...file, path: typeof file.path === "string" ? file.path : null })),
     };
     setShared(key, [...this.readQueue(key), message]);
+    this.draftContext = [];
     this.input.set_value("");
     this.pruneAttachments();
     cx.notify();
@@ -2451,6 +2489,7 @@ export default class AgentChat extends View {
     const text = restoreQueuedText(message, (file) => this.registerAttachment(file));
     const existing = this.input.value() || "";
     this.input.set_value(existing ? `${text}\n${existing}` : text);
+    this.draftContext = [...(message.context ?? []), ...this.draftContext];
     this.replaceQueuedMessage(key, id, []);
     if (message.attachments.some((file) => !file.path)) {
       this.flashNotice("Attach the missing files again before sending", cx);
@@ -2473,9 +2512,11 @@ export default class AgentChat extends View {
     this.replaceQueuedMessage(key, id, [{ ...message, sending: true }]);
     this._activeQueuedMessageId = id;
     const { text } = message;
+    const contextSuffix = this.formatContext(message.context);
+    const prompt = text + contextSuffix;
     const attachments = new Map(message.attachments.map((file) => [file.number, file]));
     const promote = steer && this.status === "working" && !attachments.size;
-    const pending = this.addPendingMessage(terminal, text, cx, { withAttachments: attachments.size > 0, follow: steer });
+    const pending = this.addPendingMessage(terminal, prompt, cx, { withAttachments: attachments.size > 0, follow: steer });
     cx.notify();
     cx.spawn(async (cx) => {
       try {
@@ -2486,10 +2527,10 @@ export default class AgentChat extends View {
           this.removePendingMessage(terminal, pending);
           return;
         }
-        await this.sendTextToTerminal(text, { terminal, cx, attachments, reply: steer, pending });
+        await this.sendTextToTerminal(text, { terminal, cx, attachments, reply: steer, pending, contextSuffix });
         this.replaceQueuedMessage(key, id, []);
         if (pending) pending.row.provisional = "Awaiting terminal…";
-        if (promote) await this.steerSent(terminal, text, cx);
+        if (promote) await this.steerSent(terminal, prompt, cx);
         if (this.terminal === terminal) {
           if (this.pinned && this._cliPageUps > 0) this.returnToLive(cx);
           await this.update(cx);
@@ -2518,25 +2559,34 @@ export default class AgentChat extends View {
     const draft = this.input.value() || "";
     const val = draft.trim();
     if (this.demo || !this.terminal || this.screenChoice() || !val) return;
+    if (this.draftContext.some((entry) => typeof entry !== "string" && entry.on !== terminalMachine(this.terminal))) {
+      this.flashNotice("Remove file references from another machine before sending", cx);
+      cx.notify();
+      return;
+    }
     if (this.status === "working" && this.sendMode === "queue") {
       this.enqueueMessage(val, cx);
       return;
     }
     const terminal = this.terminal;
+    const context = this.draftContext;
+    const contextSuffix = this.formatContext(context);
+    const prompt = val + contextSuffix;
     const attachmentSend = attachmentsIn(val, this.attachments).length ? { text: val } : null;
     const promote = this.status === "working" && this.sendMode === "steer" && !attachmentSend;
     // Keep the files referenced before clearing the draft and scheduling delivery.
     if (attachmentSend) this._sendingTexts.add(attachmentSend);
+    this.draftContext = [];
     this.input.set_value("");
-    const pending = this.addPendingMessage(terminal, val, cx, { withAttachments: Boolean(attachmentSend), follow: true });
+    const pending = this.addPendingMessage(terminal, prompt, cx, { withAttachments: Boolean(attachmentSend), follow: true });
     cx.notify();
     cx.spawn(async (cx) => {
       let delivered = false;
       try {
-        await this.sendTextToTerminal(val, { terminal, cx, reply: true, pending });
+        await this.sendTextToTerminal(val, { terminal, cx, reply: true, pending, contextSuffix });
         delivered = true;
         if (pending) pending.row.provisional = "Awaiting terminal…";
-        if (promote) await this.steerSent(terminal, val, cx);
+        if (promote) await this.steerSent(terminal, prompt, cx);
         if (this.terminal === terminal) {
           if (this.pinned && this._cliPageUps > 0) this.returnToLive(cx);
           await this.update(cx);
@@ -2544,6 +2594,7 @@ export default class AgentChat extends View {
       } catch (err) {
         if (!delivered) {
           this.removePendingMessage(terminal, pending);
+          this.draftContext = [...context, ...this.draftContext];
           const current = this.input.value() || "";
           this.input.set_value(current ? `${draft}\n${current}` : draft);
         }
@@ -2690,6 +2741,8 @@ export default class AgentChat extends View {
     this._generation++;
     this._switchGen++;
     this.diffView = null;
+    this.contextMenu = null;
+    this.feedSelection = null;
     this._updating = false;
     // A fresh reader resolves the agent's current session from scratch.
     this.transcript = null;
@@ -2848,17 +2901,249 @@ export default class AgentChat extends View {
     this.onFeedItemClick(key, cx);
   }
 
-  /** Secondary click on a feed row: copy a message's text. */
-  onRowCopy(key, cx) {
-    const block = this.findFeedBlock(key);
-    const text =
-      block?.type === "tool_group"
-        ? block.tools.map((x) => [x.title, x.detail].filter(Boolean).join("\n")).join("\n\n")
-        : block?.type === "tool"
-        ? [block.title, block.detail].filter(Boolean).join("\n")
-        : block?.revealFull ?? block?.text;
+  /** Secondary click on a feed row: open its actions menu. */
+  onRowMenu(block, event, cx) {
+    cx.stop_propagation();
+    this.openContextMenu(
+      {
+        // The ekey is the row's stable identity: a reveal renames `key` as it
+        // streams, and the menu must not vanish mid-use.
+        owner: `row-${block.ekey}`,
+        key: block.key,
+        ekey: block.ekey,
+        text: this.blockContextText(block),
+        selectionPath: this.feedTextPath(block),
+        anchor: "feed",
+      },
+      event,
+      cx
+    );
+  }
+
+  /**
+   * The text a block contributes as context: a tool group's calls, a tool's
+   * title and detail, or a message's full (revealed) text.
+   * @param {any} block
+   * @returns {string}
+   */
+  blockContextText(block) {
+    if (!block) return "";
+    if (block.type === "tool_group") {
+      return (block.tools || []).map((x) => [x.title, x.detail].filter(Boolean).join("\n")).join("\n\n");
+    }
+    if (block.type === "tool") return [block.title, block.detail].filter(Boolean).join("\n");
+    return block.revealFull ?? block.text ?? "";
+  }
+
+  /**
+   * The pasteable hc reference for the agent this chat is attached to, shaped
+   * like the tab menu's Copy reference: address first, then context.
+   * @returns {string}
+   */
+  agentReferenceLine() {
+    const address = this.terminal;
+    if (!address) return "";
+    const term = terminals().find((x) => x.address === address);
+    const agent = findAgent(address);
+    const pane =
+      panes().find((pn) => pn.terminal === address) ??
+      panes().find((pn) => pn.terminal && String(address).endsWith(`/${pn.terminal}`));
+    const space =
+      spaces().find((s) => (s.tabs ?? []).some((tab) => tab.id === pane?.tab)) ??
+      spaces().find((s) => s.active) ??
+      null;
+    const tab = (space?.tabs ?? []).find((x) => x.id === pane?.tab) ?? (space?.tabs ?? []).find((x) => x.active) ?? null;
+    const status = agent?.status;
+    return agentReference({
+      address,
+      machine: space?.machine ?? terminalMachine(address),
+      app: agentApp(agent) || "agent",
+      state: typeof status === "string" ? status : status?.state ?? "",
+      title: agent?.title || term?.name || term?.title || "",
+      tab: tab ? { id: tab.id, name: tab.name } : null,
+      space: space ? { id: space.id, name: space.name } : null,
+      cwd: term?.cwd || pane?.cwd || "",
+    });
+  }
+
+  /**
+   * Stable root for a row's selectable TextViews. An epoch prevents a
+   * renumbered row from inheriting a previous row's selection.
+   * @param {{ekey: string}} block
+   * @returns {string}
+   */
+  feedTextPath(block) {
+    return `feed-text-${this._switchGen}-${this._keyEpoch || 0}-${block.ekey}`;
+  }
+
+  /**
+   * Remembers a TextView's settled selection so the right-click menu can offer
+   * it as context. `path` is the TextView id the selection came from.
+   * @param {string} path
+   * @param {any} selection
+   */
+  trackFeedSelection(path, selection) {
+    if (selection?.text) this.feedSelection = { text: selection.text, path };
+    else if (this.feedSelection?.path === path) this.feedSelection = null;
+  }
+
+  /**
+   * Opens the actions menu at the click, inside its row or code block.
+   * Row menus live on the feed container (above every row and outside the
+   * clipped viewport), positioned at the pointer and kept on screen; a code
+   * block's menu stays on the block, which the row handler cannot reach.
+   * @param {{owner: string, key: string, ekey: string, text: string, selectionPath: string, anchor?: "feed"|"code"}} target
+   * @param {any} event the press as on_mouse_down reports it
+   * @param {any} cx
+   */
+  openContextMenu(target, event, cx) {
+    if (!target) return;
+    const local = event?.local_position ?? { x: 0, y: 0 };
+    const bounds = event?.bounds;
+    let x = Math.round(local.x ?? 0);
+    let y = Math.round(local.y ?? 0);
+    if (target.anchor === "feed") {
+      // The row menu is drawn on the feed container: convert the click from
+      // the row's content coordinates to the viewport, then clamp it so no
+      // part of the menu falls outside the visible feed.
+      const scrollY = this.pinned ? this.currentFeedLayout().maxScroll : Math.max(0, this.scrollY || 0);
+      const rowTop = this._feedBounds?.get(target.ekey)?.top;
+      const viewportTop = Number.isFinite(rowTop) ? rowTop - scrollY : 0;
+      const width = this._feedWidth > 0 ? this._feedWidth : Math.round(bounds?.width ?? 0);
+      const height = this._feedHeight > 0 ? this._feedHeight : viewportTop + Math.round(bounds?.height ?? 0);
+      x = Math.max(8, Math.min(x, Math.max(8, width - CONTEXT_MENU_WIDTH - 8)));
+      y = Math.max(8, Math.min(viewportTop + y, Math.max(8, height - CONTEXT_MENU_HEIGHT - 8)));
+    } else {
+      const width = Math.round(bounds?.width ?? 0);
+      x = Math.max(
+        6,
+        width > CONTEXT_MENU_WIDTH ? Math.min(x, width - CONTEXT_MENU_WIDTH - 6) : x
+      );
+      if (bounds?.height && y + CONTEXT_MENU_HEIGHT > bounds.height && y - CONTEXT_MENU_HEIGHT >= 0) {
+        y -= CONTEXT_MENU_HEIGHT;
+      }
+      y = Math.max(0, y);
+    }
+    // Focusing the menu can clear the native selection before the item is clicked.
+    const selection = this.feedSelection;
+    const selectedText = selection?.path.startsWith(`${target.selectionPath}.`) ? selection.text : "";
+    this.contextMenu = { ...target, selectedText, x, y };
+    this.pickerOpen = false;
+    this.sessionMenuOpen = false;
+    this.closeModelMenu();
+    cx.notify();
+  }
+
+  /** Closes the right-click menu, if one is open. */
+  closeContextMenu(cx) {
+    if (!this.contextMenu) return;
+    this.contextMenu = null;
+    cx?.notify();
+  }
+
+  /** Copies the connected agent's hc reference, like the tab menu does. */
+  copyAgentReference(cx) {
+    const line = this.agentReferenceLine();
+    if (!line) return;
+    this.contextMenu = null;
+    cx.write_to_clipboard(line);
+    this.flashNotice("Copied agent reference", cx);
+    cx.notify();
+  }
+
+  /** Stages the selected excerpt, or the clicked block, as a removable context reference. */
+  useContextInComposer(cx) {
+    const menu = this.contextMenu;
+    const text = menu?.selectedText || menu?.text;
     if (!text) return;
-    this.copy(text, block.ekey, cx);
+    this.draftContext = [...this.draftContext, text];
+    this.contextMenu = null;
+    this.input.focus();
+    cx.notify();
+  }
+
+  /** Serializes staged excerpts after the user's instruction when the message is sent. */
+  formatContext(context = []) {
+    return context.map((entry) => {
+      const text = typeof entry === "string" ? entry : `File: ${JSON.stringify(entry.path)}`;
+      return `\n\n<context>\n${text.replaceAll("</context>", "&lt;/context&gt;")}\n</context>`;
+    }).join("");
+  }
+
+  /**
+   * The anchor at the click, holding the actions menu.
+   * @param {string} owner the row or code unit this menu belongs to
+   * @param {any} t theme
+   * @param {any} cx
+   */
+  renderMenuAnchor(owner, t, cx) {
+    const menu = this.contextMenu;
+    if (!menu) return null;
+    return div()
+      .id(`ctx-anchor-${owner}`)
+      .absolute()
+      .left(menu.x)
+      .top(menu.y)
+      .child(this.renderContextMenu(t, cx));
+  }
+
+  /**
+   * The actions menu: copy the agent reference, or use the selection/block as
+   * context in the composer.
+   * @param {any} t theme
+   * @param {any} cx
+   */
+  renderContextMenu(t, cx) {
+    const menu = this.contextMenu;
+    if (!menu) return null;
+    const item = (id, icon, label, hint, action) =>
+      h_flex()
+        .id(id)
+        .h(30)
+        .px(8)
+        .gap(8)
+        .rounded(6)
+        .items_center()
+        .cursor_pointer()
+        .hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => action(cx))
+        .child(svg(icon).size(13).flex_none().text_color(t.muted || t.dim))
+        .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(t.foreground).child(label))
+        .when(Boolean(hint), (el) =>
+          el.child(div().flex_none().text_size(10.5).text_color(t.dim).child(hint))
+        );
+    return v_flex()
+      .id("chat-context-menu")
+      .w(CONTEXT_MENU_WIDTH)
+      .p(5)
+      .gap(1)
+      .rounded(10)
+      .bg(t.popover || t.raised)
+      .border_1()
+      .border_color(t.border)
+      .shadow_lg()
+      // A press on the menu must not reach the row (or the root) and dismiss
+      // it before the item's click lands.
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_mouse_down("right", (_e, cx) => cx.stop_propagation())
+      .child(
+        item(
+          "ctx-copy-reference",
+          "mods/agent-chat/icons/copy.svg",
+          "Copy agent reference",
+          terminalLocalAddress(this.terminal),
+          (cx) => this.copyAgentReference(cx)
+        )
+      )
+      .when(Boolean(menu.selectedText || menu.text), (el) => el.child(
+        item(
+          "ctx-use-context",
+          "mods/agent-chat/icons/corner-up-right.svg",
+          menu.selectedText ? "Use selection as context" : "Use block as context",
+          "",
+          (cx) => this.useContextInComposer(cx)
+        )
+      ));
   }
 
   /** Resolves actions on recorded, frozen or provisional feed rows. */
@@ -3482,7 +3767,7 @@ export default class AgentChat extends View {
                   block.mdBlocks || parseMarkdownBlocks(block.text || ""),
                   t,
                   monoFont,
-                  `md-${block.key}`
+                  this.feedTextPath(block)
                 )
               )
           )
@@ -3644,7 +3929,7 @@ export default class AgentChat extends View {
           )
           .when(open, (el) =>
             el.child(
-              thinkingBox(block.text || block.summary || "", `think-${block.ekey}`)
+              thinkingBox(block.text || block.summary || "", `${this.feedTextPath(block)}.thought`)
             )
           )
           .when(copied, (el) => el.child(copiedNote()))
@@ -3899,7 +4184,7 @@ export default class AgentChat extends View {
                             )
                         )
                         .when(thoughtOpen, (el) =>
-                          el.child(thinkingBox(thought.text, `think-${thoughtKey}`))
+                          el.child(thinkingBox(thought.text, `${this.feedTextPath(block)}.thought.${thoughtIndex}`))
                         );
                     }),
                   ...block.tools.map((tool, toolIndex) => {
@@ -4036,6 +4321,7 @@ export default class AgentChat extends View {
           .child(
             TextView.markdown(path, block.text || "")
               .selectable(true)
+              .on_selection_change((sel, _cx) => this.trackFeedSelection(path, sel))
               .on_link_click((url, cx) => this.handleLinkClick(url, cx))
           );
       }
@@ -4050,16 +4336,19 @@ export default class AgentChat extends View {
           .child(
             TextView.markdown(path, block.text)
               .selectable(true)
+              .on_selection_change((sel, _cx) => this.trackFeedSelection(path, sel))
               .on_link_click((url, cx) => this.handleLinkClick(url, cx))
           );
       }
       case "code": {
         const codeText = block.text || "";
-        const lines = codeText.split("\n");
         const codeKey = `${path}.code`;
+        const codeOwner = `code-${path}`;
+        const escapedCode = codeText.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+        const codeViewPath = `${path}.text`;
         const copied = this.copiedKey === codeKey;
-        // A code block is its own copy unit: the copy control and a secondary
-        // click both take the snippet, not the whole reply around it. Inside
+        // A code block is its own copy unit: the copy control and the actions
+        // menu both take the snippet, not the whole reply around it. Inside
         // the block's horizontal scroller the row's secondary-click handler is
         // not guaranteed to run, so the handler lives on the block itself.
         const copyCode = (cx) => {
@@ -4069,68 +4358,87 @@ export default class AgentChat extends View {
         };
         return v_flex()
           .w_full()
-          .rounded(8)
-          .bg(t.raised)
-          .border_1()
-          .border_color(withAlpha(t.border, "70"))
-          .overflow_hidden()
-          .on_mouse_down("right", (_e, cx) => copyCode(cx))
-          .child(
-            h_flex()
-              .w_full()
-              .items_center()
-              .gap(8)
-              .px(10)
-              .pt(8)
-              .pb(2)
-              .when(Boolean(block.lang), (el) =>
-                el.child(
-                  div()
-                    .font_family(monoFont)
-                    .text_size(10.5)
-                    .text_color(t.dim)
-                    .child(block.lang)
-                )
-              )
-              .child(
-                h_flex()
-                  .id(`code-copy-${codeKey}`)
-                  .flex_none()
-                  .items_center()
-                  .gap(4)
-                  .px(6)
-                  .py(2)
-                  .rounded(4)
-                  .cursor_pointer()
-                  .hover((s) => s.bg(t.hover))
-                  .on_click((_e, cx) => copyCode(cx))
-                  .child(
-                    svg(copied ? "mods/agent-chat/icons/check.svg" : "mods/agent-chat/icons/copy.svg")
-                      .size(11)
-                      .text_color(copied ? t.done : t.dim)
-                  )
-                  .child(
-                    div()
-                      .text_size(10.5)
-                      .text_color(copied ? t.done : t.dim)
-                      .child(copied ? "Copied" : "Copy")
-                  )
-              )
-          )
+          .relative()
+          .on_mouse_down("right", (event, cx) => {
+            cx.stop_propagation();
+            this.openContextMenu(
+              { owner: codeOwner, key: codeKey, ekey: codeKey, text: codeText, selectionPath: path, anchor: "code" },
+              event,
+              cx
+            );
+          })
+          // The menu is a sibling of the clipped surface, so its own box
+          // cannot hide it.
+          .when(this.contextMenu?.owner === codeOwner, (el) => el.child(this.renderMenuAnchor(codeOwner, t, cx)))
           .child(
             v_flex()
               .w_full()
-              .px(10)
-              .pb(10)
-              .items_start()
-              .overflow_x_scroll()
+              .rounded(8)
+              .bg(t.raised)
+              .border_1()
+              .border_color(withAlpha(t.border, "70"))
+              .overflow_hidden()
+              .child(
+                h_flex()
+                  .w_full()
+                  .items_center()
+                  .gap(8)
+                  .px(10)
+                  .pt(8)
+                  .pb(2)
+                  .when(Boolean(block.lang), (el) =>
+                    el.child(
+                      div()
+                        .font_family(monoFont)
+                        .text_size(10.5)
+                        .text_color(t.dim)
+                        .child(block.lang)
+                    )
+                  )
+                  .child(
+                    h_flex()
+                      .id(`code-copy-${codeKey}`)
+                      .flex_none()
+                      .items_center()
+                      .gap(4)
+                      .px(6)
+                      .py(2)
+                      .rounded(4)
+                      .cursor_pointer()
+                      .hover((s) => s.bg(t.hover))
+                      .on_click((_e, cx) => copyCode(cx))
+                      .child(
+                        svg(copied ? "mods/agent-chat/icons/check.svg" : "mods/agent-chat/icons/copy.svg")
+                          .size(11)
+                          .text_color(copied ? t.done : t.dim)
+                      )
+                      .child(
+                        div()
+                          .text_size(10.5)
+                          .text_color(copied ? t.done : t.dim)
+                          .child(copied ? "Copied" : "Copy")
+                      )
+                  )
+              )
               .child(
                 v_flex()
-                  .font_family(monoFont)
-                  .text_size(12.5)
-                  .line_height("19px")
-                  .text_color(t.foreground)
-                  .children(lines.map((line) => div().whitespace_nowrap().child(line === "" ? " " : line)))
+                  .w_full()
+                  .px(10)
+                  .pb(10)
+                  .items_start()
+                  .overflow_x_scroll()
+                  .child(
+                    v_flex()
+                      .font_family(monoFont)
+                      .text_size(12.5)
+                      .line_height("19px")
+                      .text_color(t.foreground)
+                      .child(
+                        TextView.html(codeViewPath, `<pre><code>${escapedCode}</code></pre>`)
+                          .selectable(true)
+                          .on_selection_change((sel, _cx) => this.trackFeedSelection(codeViewPath, sel))
+                      )
+                  )
               )
           );
       }
@@ -4231,6 +4539,7 @@ export default class AgentChat extends View {
                             content.trim()
                               ? TextView.markdown(`${path}.r${rowIdx}.c${c}`, content)
                                   .selectable(true)
+                                  .on_selection_change((sel, _cx) => this.trackFeedSelection(`${path}.r${rowIdx}.c${c}`, sel))
                                   .on_link_click((url, cx) => this.handleLinkClick(url, cx))
                               : ""
                           )
@@ -4337,7 +4646,7 @@ export default class AgentChat extends View {
       .w_full()
       .on_size_change(this.observeFeedRow(block.ekey))
       .on_click((_e, cx) => this.onFeedItemClick(block.key, cx))
-      .on_mouse_down("right", (_e, cx) => this.onRowCopy(block.key, cx))
+      .on_mouse_down("right", (event, cx) => this.onRowMenu(block, event, cx))
       .child(this.renderRow(block, t, monoFont));
   }
 
@@ -4721,6 +5030,8 @@ export default class AgentChat extends View {
       rowTop += this._feedRowHeights.get(block.ekey);
       return { top, bottom: rowTop };
     });
+    // The right-click menu is placed from these content coordinates.
+    this._feedBounds = new Map(visible.map((block, i) => [block.ekey, bounds[i]]));
     const sticky = stickyUserForViewport(visible, {
       scrollY,
       viewportHeight: this._feedHeight,
@@ -4807,7 +5118,27 @@ export default class AgentChat extends View {
       .when(this.status === "working", (el) => el.child(this.renderWorkingBar(t)))
       // Over the feed but outside its viewport.
       .when(showOutline, (el) => el.child(this.renderPromptRail(outline, currentKey, t)))
-      .when(Boolean(this.diffView), (el) => el.child(this.renderDiffView(t, monoFont)));
+      .when(Boolean(this.diffView), (el) => el.child(this.renderDiffView(t, monoFont)))
+      // The row actions menu sits here, over the feed: it is a sibling of the
+      // clipped viewport and is painted after every row.
+      .when(this.contextMenu?.anchor === "feed", (el) => el.child(this.renderFeedMenu(t, cx)));
+  }
+
+  /**
+   * The row actions menu, drawn over the feed at the click (openContextMenu
+   * keeps it on screen).
+   * @param {any} t theme
+   * @param {any} cx
+   */
+  renderFeedMenu(t, cx) {
+    const menu = this.contextMenu;
+    if (!menu) return null;
+    return div()
+      .id("chat-context-menu-anchor")
+      .absolute()
+      .left(menu.x)
+      .top(menu.y)
+      .child(this.renderContextMenu(t, cx));
   }
 
   /**
@@ -6314,7 +6645,25 @@ export default class AgentChat extends View {
   renderComposer(t, cx) {
     const rawVal = this.input.value() || "";
     const hasText = !this.screenChoice() && Boolean(rawVal.trim());
-    const attachments = this.composerAttachments();
+    const draftChips = [
+      ...this.draftContext.map((entry, index) => ({
+        id: `remove-context-${index}`,
+        label: typeof entry === "string" ? "Context" : entry.path.split(/[\\/]/).at(-1),
+        preview: typeof entry === "string" ? entry.slice(0, 240) : entry.path,
+        remove: (cx) => {
+          this.draftContext = this.draftContext.filter((_, i) => i !== index);
+          cx.notify();
+        },
+      })),
+      ...this.composerAttachments().map((n) => {
+        const entry = this.attachments.get(n);
+        return {
+          id: `remove-attachment-${n}`,
+          label: entry.name || `${entry.kind} #${n}`,
+          remove: (cx) => this.removeAttachment(n, cx),
+        };
+      }),
+    ];
     const working = this.status === "working";
 
     const approvalCard = this.renderPendingApprovalActions(t, cx);
@@ -6452,17 +6801,15 @@ export default class AgentChat extends View {
               ? withAlpha(t.foreground, "40")
               : t.border
           )
-          // Top attachment strip
-          .when(attachments.length > 0, (el) =>
+          // References and attachments stay above the editable message.
+          .when(draftChips.length > 0, (el) =>
             el.child(
               h_flex()
                 .flex_wrap()
                 .gap(6)
                 .children(
-                  attachments.map((n) => {
-                    const entry = this.attachments.get(n);
-                    const label = entry.name || `${entry.kind} #${n}`;
-                    return h_flex()
+                  draftChips.map(({ id, label, preview, remove }) =>
+                    h_flex()
                       .items_center()
                       .gap(6)
                       .max_w_full()
@@ -6472,21 +6819,21 @@ export default class AgentChat extends View {
                       .bg(t.background)
                       .border_1()
                       .border_color(t.border)
-                      .tooltip(label)
+                      .tooltip(preview ?? label)
                       .child(div().min_w(0).truncate().text_size(12).text_color(t.foreground).child(label))
                       .child(
                         div()
-                          .id(`remove-attachment-${n}`)
+                          .id(id)
                           .flex_none()
                           .cursor_pointer()
                           .text_size(14)
                           .text_color(t.dim)
                           .tooltip(`Remove ${label}`)
                           .hover((s) => s.text_color(t.ansi1 || "#ef4444"))
-                          .on_click((_e, cx) => this.removeAttachment(n, cx))
+                          .on_click((_e, cx) => remove(cx))
                           .child("×")
-                      );
-                  })
+                      )
+                  )
                 )
             )
           )
@@ -6744,7 +7091,7 @@ export default class AgentChat extends View {
               .flex_none()
               .text_size(11)
               .text_color(this.notice ? t.accent : t.dim)
-              .child(this.notice || "Enter to send · Shift+Enter newline · Right-click to copy")
+              .child(this.notice || "Enter to send · Shift+Enter newline · Right-click a message for actions")
           )
       );
   }
@@ -6860,6 +7207,16 @@ export default class AgentChat extends View {
     for (const b of samples) this.expanded.add(b.ekey);
     this.copiedKey = samples[0].ekey;
     out.push(...samples.map((b) => this.renderRow(b, t, monoFont)));
+    this.contextMenu = {
+      owner: `row-${samples[0].key}`,
+      key: samples[0].key,
+      ekey: samples[0].ekey,
+      text: this.blockContextText(samples[0]),
+      x: 10,
+      y: 10,
+    };
+    out.push(this.renderContextMenu(t, cx));
+    this.contextMenu = null;
     for (const b of samples) this.expanded.delete(b.ekey);
     this.copiedKey = null;
 
@@ -6958,6 +7315,10 @@ export default class AgentChat extends View {
       })
       .on_action("agent-chat.scroll-bottom", (_e, cx) => this.returnToLive(cx))
       .on_key_down((event, cx) => this.handleKeyDown(event, cx))
+      // Any press outside the menu closes it; the menu stops its own presses,
+      // and a right-click on a row opens the next menu before this runs.
+      .on_mouse_down("left", (_e, cx) => this.closeContextMenu(cx))
+      .on_mouse_down("right", (_e, cx) => this.closeContextMenu(cx))
       .relative()
       .size_full()
       .bg(t.background)

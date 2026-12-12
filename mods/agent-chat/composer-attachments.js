@@ -71,6 +71,7 @@ export function screenImageCount(screen) {
  * paths the agent can read. Images must show up as native media before submit.
  * @param {object} o
  * @param {string} o.text
+ * @param {string} [o.contextSuffix] quoted feed text, appended literally after attachment expansion
  * @param {Map<number, {kind: string}>} o.attachments
  * @param {(n: number) => Promise<string>} o.put path of the file on the agent's machine
  * @param {(text: string) => Promise<any>} o.paste pastes without Enter
@@ -80,7 +81,7 @@ export function screenImageCount(screen) {
  * @param {() => boolean} o.idle whether Esc cannot interrupt a turn
  * @param {(prompt: string) => void} [o.onSubmit] reports the assembled prompt just before Enter
  */
-export async function deliverMessage({ text, attachments, put, paste, read, keys, wait, idle, onSubmit }) {
+export async function deliverMessage({ text, attachments, put, paste, read, keys, wait, idle, onSubmit, contextSuffix = "" }) {
   const parts = splitMessage(text, attachments);
   const paths = new Map();
   for (const part of parts) {
@@ -124,6 +125,7 @@ export async function deliverMessage({ text, attachments, put, paste, read, keys
       if (!attached) throw new Error("The agent did not attach the image, so nothing was sent");
       submitted += " [Image #1] ";
     }
+    pendingText += contextSuffix;
     await pasteText();
   } catch (err) {
     if (typed) await keys(Array(typed).fill("backspace"));
