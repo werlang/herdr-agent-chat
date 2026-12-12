@@ -12,7 +12,21 @@
 // load a page at a time. Only a bounded window of rows is built, so a long
 // session does not cost a full transcript render on every poll.
 import { View, div, svg, image } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, TextView } from "gpui-base";
+import {
+  v_flex,
+  h_flex,
+  InputState,
+  Input,
+  TextareaState,
+  Textarea,
+  TextView,
+  Slider,
+  SliderState,
+  SliderTrack,
+  SliderIndicator,
+  SliderThumb,
+  Scrollbar,
+} from "gpui-base";
 import {
   hc,
   exec,
@@ -91,6 +105,7 @@ import { applyCodexModel, CODEX_MODEL_DISCOVERY, codexAppServerVersion, codexMod
 import { resolveOpenCodeModel } from "./opencode-data.js";
 import { attachOpenCodeSession, openCodeModelRef } from "./opencode-attach.js";
 import { runSessionCommand, sessionCommands } from "./session-commands.js";
+import { effortIndexFromSlider, resolveEffortIndex, sliderValueForEffort } from "./model-control.js";
 import { AntigravityTranscript } from "./antigravity-transcript.js";
 import { CopilotTranscript } from "./copilot-transcript.js";
 import { nextRevealLength, revealStart, REVEAL_STEP_MS } from "./paced-reveal.js";
@@ -504,6 +519,16 @@ export default class AgentChat extends View {
     this.inputFocused = false;
     this.pickerOpen = false;
     this.modelMenuOpen = false;
+    /** The model menu shows the searchable model list instead of the effort slider. */
+    this.modelListOpen = false;
+    /** A model picked from the list, waiting for its effort before it is applied. */
+    this.pendingModel = null;
+    /** True between a slider press and its release, so async catalogues do not move it. */
+    this._effortDragging = false;
+    /** True while set_value() runs, so its change event is not taken for a drag. */
+    this._syncingSlider = false;
+    /** When an outside press closed a menu; its trigger's click must not reopen it. */
+    this._menuDismissedAt = 0;
     this.sessionMenuOpen = false;
     /** The prompt rail's line under the pointer (renderPromptRail), by ekey. */
     this.railHover = null;
@@ -610,6 +635,20 @@ export default class AgentChat extends View {
     this.modelSearch = InputState.new({ placeholder: "Search models…", value: "" });
     this.modelSearch.on("change", (_e, cx) => cx.notify());
 
+    // The effort slider is retained state: a drag writes into it and the next
+    // frame reads it back. Only the release applies the choice to the harness.
+    this.effortSlider = SliderState.new({ min: 0, max: 100, step: 1, scale: "linear", value: 0 });
+    this.effortSlider.on("change", (_value, cx) => {
+      if (!this.modelMenuOpen || this._syncingSlider) return;
+      this._effortDragging = true;
+      cx.notify();
+    });
+    this.effortSlider.on("release", (value, cx) => {
+      if (!this.modelMenuOpen) return;
+      this._effortDragging = false;
+      this.commitEffortSlider(value, cx);
+    });
+
     cx.spawn(async (cx) => {
       try {
         this.known = await knownAgents();
@@ -648,10 +687,12 @@ export default class AgentChat extends View {
 
     this.primeScreenModel(cx);
 
-    // `props.open` ("model" | "agent" | "session" | "outline") starts with
-    // that picker open, so it can be looked at without a click.
-    if (p?.open === "model") {
+    // `props.open` ("model" | "models" | "agent" | "session" | "diff") starts
+    // with that picker open, so it can be looked at without a click.
+    if (p?.open === "model" || p?.open === "models") {
       this.modelMenuOpen = true;
+      this.modelListOpen = p.open === "models";
+      this.syncEffortSlider();
       this.refreshModels(cx);
     } else if (p?.open === "agent") {
       this.pickerOpen = true;
@@ -4993,10 +5034,329 @@ export default class AgentChat extends View {
     return this.currentModelInfo().model;
   }
 
-  /** Closes the model menu and clears any active search query. */
+  /** Closes the model menu, drops a staged model, and clears the search query. */
   closeModelMenu() {
     this.modelMenuOpen = false;
+    this.modelListOpen = false;
+    this.pendingModel = null;
+    this._effortDragging = false;
     this.modelSearch?.set_value("");
+  }
+
+  /** A press outside the model popover closes it, like any popup. */
+  dismissModelMenu(cx) {
+    if (!this.modelMenuOpen) return;
+    this._menuDismissedAt = Date.now();
+    this.closeModelMenu();
+    cx.notify();
+  }
+
+  /**
+   * Whether a trigger click is just the release of the press that dismissed
+   * the menu. Consumes the mark so the next click opens it again.
+   */
+  consumeMenuDismissal() {
+    if (!this._menuDismissedAt || Date.now() - this._menuDismissedAt > 300) return false;
+    this._menuDismissedAt = 0;
+    return true;
+  }
+
+  /** Opens the model control on the effort slider, fresh from the current model. */
+  openModelMenu(cx) {
+    this.modelMenuOpen = true;
+    this.modelListOpen = false;
+    this.pendingModel = null;
+    this.pickerOpen = false;
+    this.sessionMenuOpen = false;
+    this.refreshModels(cx);
+    this.syncEffortSlider();
+  }
+
+  /** Swaps the control to the searchable model list and focuses its search. */
+  openModelList(cx) {
+    this.modelListOpen = true;
+    if (this.modelPickerContext().showSearch) {
+      // The search input mounts on the next frame; focus it once it is there.
+      cx.timer.after(30, (cx) => {
+        if (this.modelListOpen) this.modelSearch.focus();
+        cx.notify();
+      });
+    }
+    cx.notify();
+  }
+
+  /** Returns from the model list to the effort slider, keeping a staged model. */
+  backToEffort(cx) {
+    this.modelListOpen = false;
+    this.syncEffortSlider();
+    cx.notify();
+  }
+
+  /**
+   * The model catalogue facts the control renders from: which harness is
+   * connected, its live model and effort, and the entries the list offers.
+   */
+  modelPickerContext() {
+    const agent = findAgent(this.terminal);
+    const term = terminals().find((x) => x.address === this.terminal);
+    const agentName = agent?.title || agent?.program?.name || term?.name || this.terminal || "No agent";
+    const app = agentApp(agent);
+    const isClaude = app === "claude-code";
+    const isOpenCode = app === "opencode";
+    const isCodex = app === "codex";
+    const isAntigravity = app === "antigravity" || app === "agy";
+    const isCopilot = app === "copilot";
+
+    const currentModelInfo = this.currentModelInfo();
+    const currentModelName = currentModelInfo.model;
+    const currentEffort = currentModelInfo.effort;
+
+    const agyFamilies = isAntigravity ? groupAntigravityModels(this.agyModels) : [];
+    // Use the composer selection so a transcript worker cannot override the live preset.
+    const currentAgyFamily = currentModelName
+      ? agyFamilies.find((family) => family.label === currentModelName || family.id === currentModelName)
+      : agyFamilies[0];
+
+    const currentClaudeRawId =
+      (isClaude && this.activeClaudePending()?.model) ||
+      (this.transcript instanceof ClaudeTranscript && this.transcript.terminal === this.terminal
+        ? this.transcript.model
+        : null);
+    const currentClaudeModel = isClaude
+      ? findClaudeModel(currentClaudeRawId, this.claudeModels) ||
+        this.claudeModels.find(
+          (m) => currentModelName && (m.label === currentModelName || currentModelName.includes(m.label))
+        ) ||
+        this.claudeModels[0] ||
+        null
+      : null;
+
+    const codexState = isCodex ? this.currentCodexModelInfo() : null;
+    const currentCodexModel = this.codexModels.find((m) => m.slug === codexState?.model);
+    const hasCodexCatalogue = this.codexCatalogueVersion?.terminal === this.terminal;
+    const codexInline = isCodex && hasCodexCatalogue &&
+      codexSupportsInlineModel(this.currentCodexScreen(), this.codexCatalogueVersion.value);
+
+    const totalModelCount = isClaude
+      ? this.claudeModels.length
+      : isOpenCode
+      ? this.models.length
+      : codexInline
+      ? this.codexModels.length
+      : isAntigravity
+      ? agyFamilies.length
+      : 0;
+    const showSearch = totalModelCount > MODEL_SEARCH_THRESHOLD;
+    const searchQuery = showSearch ? (this.modelSearch?.value() || "").trim() : "";
+
+    const ocModel = isOpenCode ? this.currentOpenCodeModel() : null;
+
+    return {
+      agent,
+      term,
+      agentName,
+      app,
+      isClaude,
+      isOpenCode,
+      isCodex,
+      isAntigravity,
+      isCopilot,
+      currentModelName,
+      currentEffort,
+      agyFamilies,
+      currentAgyFamily,
+      currentClaudeModel,
+      codexState,
+      currentCodexModel,
+      codexInline,
+      totalModelCount,
+      showSearch,
+      searchQuery,
+      ocModel,
+    };
+  }
+
+  /**
+   * The effort stops of the model the control points at (the staged model
+   * when one was picked), low to high, and the stop the current choice is on.
+   * @returns {{options: Array<{id: string, label: string, note: string|null}>, currentId: string|null, currentIndex: number}}
+   */
+  effortChoices(ctx = this.modelPickerContext()) {
+    if (this.demo) {
+      const options = ["low", "medium", "high", "xhigh", "max"].map((id) => ({
+        id,
+        label: effortLabel(id),
+        note: null,
+      }));
+      return { options, currentId: "high", currentIndex: 2 };
+    }
+    const pending = this.pendingModel;
+    let ids = [];
+    if (pending) {
+      if (pending.app === "opencode") ids = ["default", ...(pending.entry?.variants || []).map((v) => v.id)];
+      else if (pending.app === "claude-code") ids = (pending.entry?.efforts || []).slice();
+      else if (pending.app === "codex") {
+        ids = (pending.entry?.supported_reasoning_levels || []).map((l) => l?.effort).filter(Boolean);
+      } else if (pending.app === "antigravity") ids = (pending.family?.efforts || []).slice();
+    } else if (ctx.isOpenCode) {
+      ids = ctx.ocModel?.variants?.length
+        ? ["default", ...ctx.ocModel.variants.map((v) => v.id)]
+        : [];
+    } else if (ctx.isClaude) {
+      ids = (ctx.currentClaudeModel?.efforts || []).slice();
+    } else if (ctx.isCodex && ctx.codexInline) {
+      ids = (ctx.currentCodexModel?.supported_reasoning_levels || []).map((l) => l?.effort).filter(Boolean);
+    } else if (ctx.isAntigravity) {
+      ids = (ctx.currentAgyFamily?.efforts || []).slice();
+    }
+    // A catalogue can repeat a level (or the default alias); keep the order.
+    ids = [...new Set(ids.filter(Boolean).map(String))];
+    let currentId = ctx.currentEffort ? String(ctx.currentEffort).toLowerCase() : null;
+    if (
+      (pending ? pending.app === "opencode" : ctx.isOpenCode) &&
+      ids.includes("default") &&
+      !ids.includes(currentId)
+    ) {
+      currentId = "default";
+    }
+    const currentIndex = resolveEffortIndex(ids, currentId);
+    const options = ids.map((id) => ({
+      id,
+      label: effortLabel(id) || id,
+      note: id === "default" ? "Model default" : null,
+    }));
+    return { options, currentId: options[currentIndex]?.id ?? null, currentIndex };
+  }
+
+  /** Puts the effort slider on the choice the control is currently showing. */
+  syncEffortSlider() {
+    if (!this.effortSlider) return;
+    const { options, currentIndex } = this.effortChoices();
+    // set_value runs synchronously; the flag keeps its change event from
+    // counting as a drag and freezing later catalogue syncs.
+    this._syncingSlider = true;
+    this.effortSlider.set_value(sliderValueForEffort(currentIndex, options.length));
+    this._syncingSlider = false;
+  }
+
+  /** Releases the slider on a stop: applies the effort, or the staged model and effort together. */
+  commitEffortSlider(value, cx) {
+    const { options } = this.effortChoices();
+    if (options.length === 0) return;
+    this.commitEffortIndex(effortIndexFromSlider(value, options.length), cx);
+  }
+
+  /** Applies one effort stop, from the slider release or a tick label. */
+  commitEffortIndex(index, cx) {
+    const { options } = this.effortChoices();
+    const choice = options[index];
+    if (!choice) return;
+    if (this.pendingModel) this.applyPendingModel(choice, cx);
+    else this.applyEffortChoice(choice, cx);
+  }
+
+  /** Applies an effort to the model already selected in the harness. */
+  applyEffortChoice(choice, cx) {
+    if (this.demo) {
+      this.closeModelMenu();
+      cx.notify();
+      return;
+    }
+    const ctx = this.modelPickerContext();
+    const current = ctx.currentEffort ? String(ctx.currentEffort).toLowerCase() : null;
+    if (current && choice.id.toLowerCase() === current) {
+      // Released on the stop already in use: nothing to send.
+      this.closeModelMenu();
+      cx.notify();
+      return;
+    }
+    if (ctx.isOpenCode) {
+      if (ctx.ocModel) this.switchOpenCodeModel(ctx.ocModel, cx, choice.id === "default" ? null : choice.id);
+    } else if (ctx.isCodex) {
+      if (ctx.currentCodexModel) this.switchCodexModel(ctx.currentCodexModel, choice.id, cx, true);
+    } else if (ctx.isAntigravity) {
+      const family = ctx.currentAgyFamily;
+      const target =
+        family?.variants?.[choice.id] ||
+        family?.variants?.medium ||
+        Object.values(family?.variants || {})[0];
+      if (target) this.switchAntigravityModel(target, cx);
+    } else {
+      this.chooseModel(`/effort ${choice.id}`, cx);
+    }
+  }
+
+  /**
+   * Takes a model from the list. Models with effort stops are staged until
+   * the slider is released; the rest apply at once with their default.
+   */
+  pickModel(entry, cx) {
+    if (entry.app === "native") {
+      this.chooseModel(entry.command, cx);
+      return;
+    }
+    this.modelSearch?.set_value("");
+    this.pendingModel = entry;
+    const { options, currentIndex } = this.effortChoices();
+    if (options.length <= 1) {
+      this.applyPendingModel(options[currentIndex] || { id: null }, cx);
+      return;
+    }
+    this.modelListOpen = false;
+    this.syncEffortSlider();
+    cx.notify();
+  }
+
+  /** Sends the staged model and the released effort to the harness together. */
+  applyPendingModel(choice, cx) {
+    const pending = this.pendingModel;
+    if (!pending) return;
+    this.pendingModel = null;
+    if (pending.app === "opencode" && pending.entry) {
+      this.switchOpenCodeModel(pending.entry, cx, choice.id === "default" ? null : choice.id);
+    } else if (pending.app === "codex" && pending.entry) {
+      this.switchCodexModel(pending.entry, choice.id, cx);
+    } else if (pending.app === "antigravity" && pending.family) {
+      const target =
+        pending.family.variants?.[choice.id] ||
+        pending.family.variants?.medium ||
+        Object.values(pending.family.variants || {})[0] ||
+        pending.family.id;
+      this.switchAntigravityModel(target, cx);
+    } else if (pending.app === "claude-code" && pending.entry) {
+      this.switchClaudeModel(pending.entry.id, choice.id, cx);
+    }
+  }
+
+  /**
+   * Sends Claude the chosen model and effort in order. Both are shown
+   * optimistically until the transcript confirms them.
+   */
+  switchClaudeModel(modelId, effortId, cx) {
+    if (!this.beginModelSelection(cx)) return;
+    this.setClaudePending(`/model ${modelId}`);
+    if (effortId) this.setClaudePending(`/effort ${effortId}`);
+    const terminal = this.terminal;
+    cx.spawn(async (cx) => {
+      try {
+        await this.sendTextToTerminal(`/model ${modelId}`);
+        if (effortId) {
+          // Claude applies the first command before it takes the next.
+          await new Promise((resolve) => cx.timer.after(350, resolve));
+          if (this.terminal !== terminal) return;
+          await this.sendTextToTerminal(`/effort ${effortId}`);
+        }
+        await this.update(cx);
+        // Re-read quickly instead of waiting for the 1 s poll.
+        for (let i = 0; i < 6 && this.claudePending; i++) {
+          await new Promise((resolve) => cx.timer.after(300, resolve));
+          await this.update(cx);
+        }
+      } catch (err) {
+        this.flashNotice(err, cx);
+      }
+      cx.notify();
+    });
   }
 
   /** Switches Antigravity's model optimistically and sends `/model <id>`. */
@@ -5041,7 +5401,12 @@ export default class AgentChat extends View {
     const p = this.claudePending;
     if (!p) return null;
     const tr = this.transcript instanceof ClaudeTranscript && this.transcript.terminal === p.terminal ? this.transcript : null;
-    const confirmed = tr && ((p.model && tr.model !== p.base.model) || (p.effort && tr.effort !== p.base.effort));
+    // Every requested field must have moved: a two-step model+effort switch
+    // must not drop its effort as soon as the model lands.
+    const confirmed =
+      Boolean(tr) &&
+      (!p.model || tr.model !== p.base.model) &&
+      (!p.effort || tr.effort !== p.base.effort);
     if (p.terminal !== this.terminal || confirmed || Date.now() - p.at > 10_000) {
       this.claudePending = null;
       return null;
@@ -5168,6 +5533,9 @@ export default class AgentChat extends View {
       } finally {
         this.modelsLoading = false;
         if (terminal === this.terminal) this.modelsAt = Date.now();
+        // A catalogue that landed while the control is open fills its stops,
+        // unless the pointer is on the slider right now.
+        if (terminal === this.terminal && this.modelMenuOpen && !this._effortDragging) this.syncEffortSlider();
         cx.notify();
       }
     });
@@ -5313,24 +5681,260 @@ export default class AgentChat extends View {
   }
 
   /**
-   * Two-column Model & Reasoning Effort Popover. `maxH` keeps the floating
+   * The model & effort control: the effort slider for the current (or staged)
+   * model, or the searchable model list it opens. `maxH` keeps the floating
    * menu inside the room left above the composer.
    */
   renderModelMenu(t, cx, maxH = 420) {
-    const agent = findAgent(this.terminal);
-    const term = terminals().find((x) => x.address === this.terminal);
-    const agentName = agent?.title || agent?.program?.name || term?.name || this.terminal || "No agent";
-    const app = agentApp(agent);
-    const isClaude = app === "claude-code";
-    const isOpenCode = app === "opencode";
-    const isCodex = app === "codex";
-    const isAntigravity = app === "antigravity" || app === "agy";
-    const isCopilot = app === "copilot";
+    return this.modelListOpen ? this.renderModelList(t, cx, maxH) : this.renderEffortControl(t, cx);
+  }
 
-    const currentModelInfo = this.currentModelInfo();
-    const currentModelName = currentModelInfo.model;
-    const currentEffort = currentModelInfo.effort;
+  /** The provider line shown under the model name in the control. */
+  modelProviderLabel(ctx) {
+    if (this.demo) return "Claude Code";
+    if (ctx.isOpenCode) {
+      const model = this.currentOpenCodeModel();
+      const id = this.pendingModel?.provider || (model ? this.providers[model.providerID] || model.providerID : null);
+      return id || "OpenCode";
+    }
+    if (ctx.isClaude) return "Claude Code";
+    if (ctx.isCodex) return "Codex";
+    if (ctx.isAntigravity) return "Antigravity";
+    if (ctx.isCopilot) return "Copilot";
+    return ctx.agentName;
+  }
 
+  /**
+   * The compact view: the model header and a discrete effort slider. The
+   * slider only commits on release, so dragging previews without switching.
+   */
+  renderEffortControl(t, cx) {
+    const ctx = this.modelPickerContext();
+    const pending = this.pendingModel;
+    const info = this.currentModelInfo();
+    const modelLabel = pending?.label || info.model || "Model";
+    const providerLabel = this.modelProviderLabel(ctx);
+    const { options } = this.effortChoices(ctx);
+    const value = Number(this.effortSlider?.value()) || 0;
+    const index = options.length ? effortIndexFromSlider(value, options.length) : -1;
+    const active = options[index] || null;
+    const hasEfforts = options.length > 0;
+
+    const slider = hasEfforts
+      ? Slider.new(this.effortSlider)
+          .axis("horizontal")
+          .w_full()
+          .px(2)
+          .child(
+            SliderTrack.new(this.effortSlider)
+              .flex()
+              .items_center()
+              .w_full()
+              .h(28)
+              .child(
+                SliderIndicator.new(this.effortSlider)
+                  .relative()
+                  .w_full()
+                  .h(8)
+                  .rounded(4)
+                  .bg(withAlpha(t.dim, "35"))
+                  .range_style((fill) => fill.rounded(4).bg(t.accent))
+                  .child(
+                    SliderThumb.new(this.effortSlider)
+                      .id("model-effort-thumb")
+                      .start(false)
+                      .size(20)
+                      .rounded(10)
+                      // Center the handle on its value: the shell places its
+                      // left edge at the position otherwise.
+                      .ml(-10)
+                      // And center it on the groove: the indicator is 8px
+                      // tall, the handle 20px, and it lays out from the top.
+                      .mt(-6)
+                      .bg(t.accent)
+                      .border_2()
+                      .border_color(t.raised)
+                  )
+              )
+          )
+      : null;
+
+    return v_flex()
+      .id("model-menu")
+      .w(340)
+      .max_w("100%")
+      .rounded(16)
+      .bg(t.raised)
+      .border_1()
+      .border_color(t.border)
+      .overflow_hidden()
+      .on_mouse_down_out((_e, cx) => this.dismissModelMenu(cx))
+      .p(8)
+      .child(
+        h_flex()
+          .id("model-menu-model-row")
+          .w_full()
+          .items_center()
+          .gap(8)
+          .px(8)
+          .py(7)
+          .rounded(9)
+          .cursor_pointer()
+          .hover((s) => s.bg(t.hover))
+          .on_click((_e, cx) => this.openModelList(cx))
+          .child(
+            v_flex()
+              .flex_1()
+              .min_w(0)
+              .child(div().truncate().text_size(13).font_semibold().text_color(t.foreground).child(modelLabel))
+              .when(Boolean(providerLabel), (el) =>
+                el.child(div().truncate().text_size(10.5).text_color(t.dim).child(providerLabel))
+              )
+          )
+          .child(div().flex_none().text_size(10.5).text_color(t.dim).child("Change"))
+          .child(svg("mods/agent-chat/icons/chevron-right.svg").size(10).flex_none().text_color(t.dim))
+      )
+      .when(Boolean(pending), (el) =>
+        el.child(
+          h_flex()
+            .mx(6)
+            .mb(4)
+            .px(8)
+            .py(5)
+            .rounded(7)
+            .bg(withAlpha(t.accent, "14"))
+            .items_center()
+            .gap(6)
+            .child(
+              div()
+                .flex_1()
+                .min_w(0)
+                .text_size(10.5)
+                .text_color(t.accent)
+                .child(`Switches to ${pending.label} when you release`)
+            )
+            .child(
+              div()
+                .id("model-pending-apply")
+                .flex_none()
+                .cursor_pointer()
+                .text_size(10.5)
+                .font_medium()
+                .text_color(t.accent)
+                .hover((s) => s.text_color(t.foreground))
+                .on_click((_e, cx) => this.applyPendingModel(active || { id: null }, cx))
+                .child("Apply")
+            )
+            .child(
+              div()
+                .id("model-pending-cancel")
+                .flex_none()
+                .cursor_pointer()
+                .text_size(10.5)
+                .text_color(t.dim)
+                .hover((s) => s.text_color(t.foreground))
+                .on_click((_e, cx) => {
+                  this.pendingModel = null;
+                  this.syncEffortSlider();
+                  cx.notify();
+                })
+                .child("Cancel")
+            )
+        )
+      )
+      .child(
+        v_flex()
+          .w_full()
+          .px(8)
+          .pt(4)
+          .pb(4)
+          .gap(6)
+          .child(
+            h_flex()
+              .items_center()
+              .justify_between()
+              .child(
+                div().text_size(10.5).font_semibold().text_color(t.dim).child("REASONING EFFORT")
+              )
+              .when(Boolean(active), (el) =>
+                el.child(
+                  h_flex()
+                    .items_center()
+                    .gap(6)
+                    .child(renderEffortGlyph(active.id, t, true))
+                    .child(div().text_size(11.5).font_medium().text_color(t.accent).child(active.label))
+                )
+              )
+          )
+          .when(Boolean(slider), (el) => el.child(slider))
+          .when(hasEfforts, (el) =>
+            el.child(
+              div()
+                .relative()
+                .w_full()
+                .h(14)
+                .children(
+                  options.map((option, i) => {
+                    const pct = sliderValueForEffort(i, options.length);
+                    const label = div()
+                      .id(`effort-stop-${option.id}`)
+                      .absolute()
+                      .top(0)
+                      .cursor_pointer()
+                      .text_size(9.5)
+                      .text_color(i === index ? t.accent : t.dim)
+                      .when(i === index, (x) => x.font_medium())
+                      .hover((s) => s.text_color(t.foreground))
+                      .on_click((_e, cx) => this.commitEffortIndex(i, cx))
+                      .child(option.label);
+                    // Each label sits under its stop, centered except at the
+                    // ends, where centering would push it past the track.
+                    if (i === 0) return label.left(0).text_left();
+                    if (i === options.length - 1) return label.right(0).text_right();
+                    return label.left(`${pct}%`).ml(-30).w(60).text_center();
+                  })
+                )
+            )
+          )
+          .when(!hasEfforts, (el) =>
+            el.child(
+              div()
+                .py(4)
+                .text_size(11.5)
+                .text_color(t.dim)
+                .child(
+                  this.modelsLoading
+                    ? "Loading model details…"
+                    : ctx.isCodex && !ctx.codexInline
+                    ? "Choose an effort in Codex’s native picker."
+                    : "This model has no effort levels."
+                )
+            )
+          )
+          .when(hasEfforts, (el) =>
+            el.child(
+              div()
+                .text_size(10)
+                .text_color(t.dim)
+                .child(
+                  this._effortDragging
+                    ? "Release to apply"
+                    : pending
+                    ? "Pick an effort, then release to apply both"
+                    : "The effort applies when you release"
+                )
+            )
+          )
+      );
+  }
+
+  /**
+   * The searchable model list, grouped by provider where the catalogue has
+   * one. Picking a model stages it and returns to the effort slider, except
+   * for models with no effort levels, which apply at once.
+   */
+  renderModelList(t, cx, maxH) {
+    const ctx = this.modelPickerContext();
     const row = (id, title, note, selected, onClick) =>
       h_flex()
         .id(id)
@@ -5348,78 +5952,43 @@ export default class AgentChat extends View {
             .min_w(0)
             .child(
               div()
+                .truncate()
                 .text_size(12.5)
                 .font_medium()
                 .text_color(selected ? t.accent : t.foreground)
                 .child(title)
             )
-            .when(Boolean(note), (el) => el.child(div().text_size(11).text_color(t.dim).child(note)))
+            .when(Boolean(note), (el) => el.child(div().truncate().text_size(11).text_color(t.dim).child(note)))
         )
         .when(selected, (el) => el.child(svg("mods/agent-chat/icons/check.svg").size(13).text_color(t.accent)));
 
-    const agyFamilies = isAntigravity
-      ? groupAntigravityModels(this.agyModels)
-      : [];
-    // Use the composer selection so a transcript worker cannot override the live preset.
-    const currentAgyFamily = currentModelName
-      ? agyFamilies.find((family) => family.label === currentModelName || family.id === currentModelName)
-      : agyFamilies[0];
-
-    const currentClaudeRawId =
-      (isClaude && this.activeClaudePending()?.model) ||
-      (this.transcript instanceof ClaudeTranscript && this.transcript.terminal === this.terminal
-        ? this.transcript.model
-        : null);
-    const currentClaudeModel = isClaude
-      ? findClaudeModel(currentClaudeRawId, this.claudeModels) ||
-        this.claudeModels.find(
-          (m) => currentModelName && (m.label === currentModelName || currentModelName.includes(m.label))
-        ) ||
-        this.claudeModels[0] ||
-        null
-      : null;
-
-    const codexState = isCodex ? this.currentCodexModelInfo() : null;
-    const currentCodexModel = this.codexModels.find((m) => m.slug === codexState?.model);
-    const hasCodexCatalogue = this.codexCatalogueVersion?.terminal === this.terminal;
-    const codexInline = isCodex && hasCodexCatalogue &&
-      codexSupportsInlineModel(this.currentCodexScreen(), this.codexCatalogueVersion.value);
-
-    const totalModelCount = isClaude
-      ? this.claudeModels.length
-      : isOpenCode
-      ? this.models.length
-      : codexInline
-      ? this.codexModels.length
-      : isAntigravity
-      ? agyFamilies.length
-      : 0;
-    const showSearch = totalModelCount > MODEL_SEARCH_THRESHOLD;
-    const searchQuery = showSearch ? (this.modelSearch?.value() || "").trim() : "";
-
     /** @type {any[]} */
     let modelRows = [];
-    if (isClaude && this.claudeModels.length > 0) {
+    if (ctx.isClaude && this.claudeModels.length > 0) {
       const filtered = this.claudeModels.filter((m) =>
-        matchesModelQuery(searchQuery, [m.label, m.id, m.note])
+        matchesModelQuery(ctx.searchQuery, [m.label, m.id, m.note])
       );
       modelRows = filtered.map((m) =>
         row(
           `model-${m.id}`,
           m.label,
           m.note,
-          m.id !== "default" && Boolean(currentClaudeModel && currentClaudeModel.id === m.id),
-          (_e, cx) => this.chooseModel(`/model ${m.id}`, cx)
+          m.id !== "default" && Boolean(ctx.currentClaudeModel && ctx.currentClaudeModel.id === m.id),
+          (_e, cx) =>
+            this.pickModel(
+              { app: "claude-code", id: m.id, label: m.label, provider: "Claude Code", entry: m },
+              cx
+            )
         )
       );
-      if (!searchQuery) {
+      if (!ctx.searchQuery) {
         modelRows.push(
           row("model-open-native", "More models…", "Open Claude Code's /model picker", false, (_e, cx) =>
             this.chooseModel("/model", cx)
           )
         );
       }
-    } else if (isClaude) {
+    } else if (ctx.isClaude) {
       modelRows = [
         row(
           "model-open-native",
@@ -5429,25 +5998,25 @@ export default class AgentChat extends View {
           (_e, cx) => this.chooseModel("/model", cx)
         ),
       ];
-    } else if (isOpenCode && this.models.length > 0) {
+    } else if (ctx.isOpenCode && this.models.length > 0) {
       const groups = new Map();
       for (const m of this.models) {
         if (!groups.has(m.providerID)) groups.set(m.providerID, []);
         groups.get(m.providerID).push(m);
       }
       const providerName = (id) => this.providers[id] || id;
-      const currentProvider = this.currentOpenCodeModel()?.providerID;
+      const ocCurrent = this.currentOpenCodeModel();
+      const currentProvider = ocCurrent?.providerID;
       const order = [...groups.keys()].sort((a, b) => {
         if (a === currentProvider) return -1;
         if (b === currentProvider) return 1;
         return providerName(a).localeCompare(providerName(b));
       });
-      const ocCurrent = this.currentOpenCodeModel();
       for (const provider of order) {
         const pName = providerName(provider);
         const entries = groups
           .get(provider)
-          .filter((m) => matchesModelQuery(searchQuery, [m.name, m.modelID, pName, provider]))
+          .filter((m) => matchesModelQuery(ctx.searchQuery, [m.name, m.modelID, pName, provider]))
           .slice()
           .sort((a, b) => (a.name || a.modelID).localeCompare(b.name || b.modelID));
         if (entries.length === 0) continue;
@@ -5457,31 +6026,32 @@ export default class AgentChat extends View {
         for (const m of entries) {
           const isCurrent = ocCurrent
             ? ocCurrent.providerID === m.providerID && ocCurrent.modelID === m.modelID
-            : Boolean(currentModelName && (currentModelName === m.name || currentModelName === m.modelID));
+            : Boolean(ctx.currentModelName && (ctx.currentModelName === m.name || ctx.currentModelName === m.modelID));
+          const label = m.name || prettyModel(m.modelID) || m.modelID;
           modelRows.push(
-            row(
-              `model-${provider}-${m.modelID}`,
-              m.name || prettyModel(m.modelID) || m.modelID,
-              "",
-              isCurrent,
-              (_e, cx) => this.switchOpenCodeModel(m, cx)
+            row(`model-${provider}-${m.modelID}`, label, "", isCurrent, (_e, cx) =>
+              this.pickModel({ app: "opencode", id: m.modelID, label, provider: pName, entry: m }, cx)
             )
           );
         }
       }
-    } else if (codexInline && this.codexModels.length > 0) {
+    } else if (ctx.codexInline && this.codexModels.length > 0) {
       modelRows = this.codexModels
-        .filter((m) => matchesModelQuery(searchQuery, [m.display_name, m.slug, m.description]))
+        .filter((m) => matchesModelQuery(ctx.searchQuery, [m.display_name, m.slug, m.description]))
         .map((m) =>
           row(
             `model-${m.slug}`,
             m.display_name || m.slug,
             m.description || "",
-            m.slug === currentCodexModel?.slug,
-            (_e, cx) => this.switchCodexModel(m, codexModelEffort(m, codexState?.effort), cx)
+            m.slug === ctx.currentCodexModel?.slug,
+            (_e, cx) =>
+              this.pickModel(
+                { app: "codex", id: m.slug, label: m.display_name || m.slug, provider: "Codex", entry: m },
+                cx
+              )
           )
         );
-    } else if (isCodex) {
+    } else if (ctx.isCodex) {
       modelRows = [
         row(
           "model-open-native",
@@ -5491,21 +6061,23 @@ export default class AgentChat extends View {
           (_e, cx) => this.chooseModel("/model", cx)
         ),
       ];
-    } else if (isAntigravity && agyFamilies.length > 0) {
-      modelRows = agyFamilies
-        .filter((fam) => matchesModelQuery(searchQuery, [fam.label, fam.id, ...Object.values(fam.variants)]))
-        .map((fam) => {
-          const curEff = (currentEffort || "medium").toLowerCase();
-          const targetId = fam.variants[curEff] || fam.variants.medium || fam.variants.default || Object.values(fam.variants)[0] || fam.id;
-          return row(
+    } else if (ctx.isAntigravity && ctx.agyFamilies.length > 0) {
+      modelRows = ctx.agyFamilies
+        .filter((fam) => matchesModelQuery(ctx.searchQuery, [fam.label, fam.id, ...Object.values(fam.variants)]))
+        .map((fam) =>
+          row(
             `model-${fam.id}`,
             fam.label,
             "",
-            Boolean(currentAgyFamily && currentAgyFamily.id === fam.id),
-            (_e, cx) => this.switchAntigravityModel(targetId, cx)
-          );
-        });
-    } else if (isAntigravity) {
+            Boolean(ctx.currentAgyFamily && ctx.currentAgyFamily.id === fam.id),
+            (_e, cx) =>
+              this.pickModel(
+                { app: "antigravity", id: fam.id, label: fam.label, provider: "Antigravity", family: fam },
+                cx
+              )
+          )
+        );
+    } else if (ctx.isAntigravity) {
       modelRows = [
         row(
           "model-open-native",
@@ -5515,223 +6087,137 @@ export default class AgentChat extends View {
           (_e, cx) => this.chooseModel("/model", cx)
         ),
       ];
-    } else if (isCopilot) {
+    } else if (ctx.isCopilot) {
       modelRows = [
-        row("model-open-native", "Open Copilot /model selector", `Run /model in ${agentName}`, false, (_e, cx) =>
+        row("model-open-native", "Open Copilot /model selector", `Run /model in ${ctx.agentName}`, false, (_e, cx) =>
           this.chooseModel("/model", cx)
         ),
       ];
     } else {
       modelRows = [
-        row("model-open-native", "Open native model selector", `Run /models in ${agentName}`, false, (_e, cx) =>
+        row("model-open-native", "Open native model selector", `Run /models in ${ctx.agentName}`, false, (_e, cx) =>
           this.chooseModel("/models", cx)
         ),
       ];
     }
 
-    if (searchQuery && modelRows.length === 0) {
+    if (ctx.searchQuery && modelRows.length === 0) {
       modelRows = [
         div()
           .px(10)
           .py(12)
           .text_size(12)
           .text_color(t.dim)
-          .child(`No models match "${searchQuery}".`),
+          .child(`No models match "${ctx.searchQuery}".`),
       ];
     }
 
-    const ocModel = isOpenCode ? this.currentOpenCodeModel() : null;
-    const claudeEfforts = isClaude && currentClaudeModel?.efforts?.length
-      ? currentClaudeModel.efforts.map((id) => ({ id, label: effortLabel(id), note: null }))
-      : [];
-    const codexEfforts = codexInline
-      ? (currentCodexModel?.supported_reasoning_levels || [])
-          .map((l) => l?.effort)
-          .filter(Boolean)
-          .map((id) => ({ id, label: effortLabel(id), note: null }))
-      : [];
-    const agyEfforts = isAntigravity && currentAgyFamily?.efforts?.length
-      ? currentAgyFamily.efforts.map((id) => ({ id, label: effortLabel(id), note: null }))
-      : [];
-
-    const effortOptions = isOpenCode
-      ? ocModel?.variants?.length
-        ? [
-            { id: "default", label: "Default", note: "Model default" },
-            ...ocModel.variants.map((v) => ({ id: v.id, label: effortLabel(v.id), note: null })),
-          ]
-        : []
-      : isClaude
-      ? claudeEfforts
-      : isCodex
-      ? codexEfforts
-      : isAntigravity
-      ? agyEfforts
-      : [];
-    const pickEffort = (id, cx) => {
-      if (isOpenCode) {
-        if (ocModel) this.switchOpenCodeModel(ocModel, cx, id === "default" ? null : id);
-      } else if (isCodex) {
-        if (currentCodexModel) this.switchCodexModel(currentCodexModel, id, cx, true);
-      } else if (isAntigravity && currentAgyFamily?.variants?.[id]) {
-        this.switchAntigravityModel(currentAgyFamily.variants[id], cx);
-      } else {
-        this.chooseModel(`/effort ${id}`, cx);
-      }
-    };
-    const effortRows = effortOptions.map((e) => {
-      const isSelected = currentEffort
-        ? currentEffort.toLowerCase() === e.id
-        : isOpenCode && e.id === "default";
-      return h_flex()
-        .id(`effort-${e.id}`)
-        .items_center()
-        .justify_between()
-        .px(8)
-        .py(6)
-        .rounded(8)
-        .cursor_pointer()
-        .hover((s) => s.bg(t.hover))
-        .on_click((_e, cx) => pickEffort(e.id, cx))
-        .child(
-          h_flex()
-            .items_center()
-            .gap(8)
-            .child(renderEffortGlyph(e.id, t, true))
-            .child(
-              v_flex()
-                .child(
-                  div()
-                    .text_size(12.5)
-                    .font_medium()
-                    .text_color(isSelected ? t.accent : t.foreground)
-                    .child(e.label)
-                )
-                .when(Boolean(e.note), (el) =>
-                  el.child(div().text_size(10.5).text_color(t.dim).child(e.note))
-                )
-            )
-        )
-        .when(isSelected, (el) =>
-          el.child(svg("mods/agent-chat/icons/check.svg").size(13).text_color(t.accent))
-        );
-    });
-    const emptyEffortNote = this.modelsLoading
-      ? "Loading model details…"
-      : isCodex && !codexInline
-      ? "Choose an effort in Codex’s native picker."
-      : "This model has no effort levels.";
-
     return v_flex()
       .id("model-menu")
-      .w_full()
+      .w(340)
+      .max_w("100%")
       .max_h(maxH)
       .rounded(16)
       .bg(t.raised)
       .border_1()
       .border_color(t.border)
       .overflow_hidden()
+      .on_mouse_down_out((_e, cx) => this.dismissModelMenu(cx))
       .child(
         h_flex()
           .w_full()
-          .h(Math.min(340, Math.max(160, maxH - 2)))
-          // Left Column: Models
+          .items_center()
+          .gap(8)
+          .px(12)
+          .py(9)
+          .border_b(1)
+          .border_color(t.border)
           .child(
-            v_flex()
-              .id("model-menu-models")
+            h_flex()
+              .id("model-menu-back")
+              .flex_none()
+              .items_center()
+              .gap(4)
+              .px(6)
+              .py(3)
+              .rounded(6)
+              .cursor_pointer()
+              .hover((s) => s.bg(t.hover))
+              .on_click((_e, cx) => this.backToEffort(cx))
+              .child(div().text_size(13).text_color(t.dim).child("‹"))
+              .child(div().text_size(11.5).text_color(t.dim).child("Effort"))
+          )
+          .child(
+            div()
               .flex_1()
               .min_w(0)
-              .h_full()
-              .p(8)
-              .border_r(1)
-              .border_color(t.border)
-              .child(
-                div()
-                  .flex_none()
-                  .px(8)
-                  .pt(4)
-                  .pb(6)
-                  .text_size(10.5)
-                  .font_semibold()
-                  .text_color(t.dim)
-                  .child("MODELS")
-              )
-              .when(showSearch, (el) =>
-                el.child(
-                  h_flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(6)
-                    .mx(4)
-                    .mb(6)
-                    .px(8)
-                    .h(28)
-                    .rounded(8)
-                    .bg(t.background)
-                    .border_1()
-                    .border_color(t.border)
-                    .child(svg("mods/agent-chat/icons/search.svg").size(12).flex_none().text_color(t.dim))
-                    .child(
-                      div()
-                        .flex_1()
-                        .min_w(0)
-                        .child(Input.new(this.modelSearch).w_full().text_size(12).text_color(t.foreground))
-                    )
-                    .when(Boolean(searchQuery), (bar) =>
-                      bar.child(
-                        div()
-                          .id("model-search-clear")
-                          .cursor_pointer()
-                          .px(4)
-                          .text_size(13)
-                          .text_color(t.dim)
-                          .hover((s) => s.text_color(t.foreground))
-                          .on_click((_e, cx) => {
-                            this.modelSearch.set_value("");
-                            cx.notify();
-                          })
-                          .child("×")
-                      )
-                    )
-                )
-              )
-              .child(
-                v_flex()
-                  .id("model-menu-models-list")
-                  .flex_1()
-                  .min_h(0)
-                  .overflow_y_scrollbar()
-                  .children(modelRows)
-              )
+              .truncate()
+              .text_size(11.5)
+              .text_color(t.dim)
+              .child(ctx.currentModelName || "Models")
           )
-          // Right Column: Reasoning Effort
+      )
+      .when(ctx.showSearch, (el) =>
+        el.child(
+          h_flex()
+            .flex_none()
+            .items_center()
+            .gap(6)
+            .mx(8)
+            .mt(8)
+            .px(8)
+            .h(28)
+            .rounded(8)
+            .bg(t.background)
+            .border_1()
+            .border_color(t.border)
+            .child(svg("mods/agent-chat/icons/search.svg").size(12).flex_none().text_color(t.dim))
+            .child(
+              div()
+                .flex_1()
+                .min_w(0)
+                .child(Input.new(this.modelSearch).w_full().text_size(12).text_color(t.foreground))
+            )
+            .when(Boolean(ctx.searchQuery), (bar) =>
+              bar.child(
+                div()
+                  .id("model-search-clear")
+                  .cursor_pointer()
+                  .px(4)
+                  .text_size(13)
+                  .text_color(t.dim)
+                  .hover((s) => s.text_color(t.foreground))
+                  .on_click((_e, cx) => {
+                    this.modelSearch.set_value("");
+                    cx.notify();
+                  })
+                  .child("×")
+              )
+            )
+        )
+      )
+      .child(
+        v_flex()
+          .relative()
+          .h(Math.min(320, Math.max(140, maxH - 86)))
           .child(
             v_flex()
-              .id("model-menu-efforts")
-              .w(180)
-              .h_full()
+              .id("model-menu-models-list")
+              .size_full()
+              .overflow_y_scroll()
               .p(8)
-              .overflow_y_scrollbar()
-              .child(
-                div()
-                  .px(8)
-                  .pt(4)
-                  .pb(6)
-                  .text_size(10.5)
-                  .font_semibold()
-                  .text_color(t.dim)
-                  .child("REASONING EFFORT")
-              )
-              .children(effortRows)
-              .when(effortRows.length === 0, (el) =>
-                el.child(
-                  div()
-                    .px(8)
-                    .text_size(11)
-                    .text_color(t.dim)
-                    .child(emptyEffortNote)
-                )
-              )
+              .children(modelRows)
+          )
+          // Always visible: the list is taller than its box, and a bar that
+          // only appears while scrolling leaves no sign that there is more.
+          .child(
+            Scrollbar.vertical("model-menu-models-list")
+              .mode("always")
+              .absolute()
+              .top(0)
+              .bottom(0)
+              .right(0)
+              .w(6)
           )
       );
   }
@@ -5778,9 +6264,28 @@ export default class AgentChat extends View {
         );
     }
 
-    const picker = this.pickerOpen
-      ? this.renderAgentPicker(t, monoFont, cx, maxH)
-      : this.renderModelMenu(t, cx, maxH);
+    if (!this.pickerOpen && this.modelMenuOpen) {
+      // The model control is a compact popover anchored to the model trigger
+      // on the right of the composer, not a drawer across the conversation.
+      const menu = this.renderModelMenu(t, cx, maxH);
+      return h_flex()
+        .id("chat-drawer-overlay")
+        .absolute()
+        .left(0)
+        .right(0)
+        .bottom(composerTop)
+        .px(16)
+        .justify_center()
+        .child(
+          h_flex()
+            .w_full()
+            .max_w(COLUMN)
+            .justify_end()
+            .child(menu)
+        );
+    }
+
+    const picker = this.renderAgentPicker(t, monoFont, cx, maxH);
 
     return h_flex()
       .id("chat-drawer-overlay")
@@ -6094,14 +6599,9 @@ export default class AgentChat extends View {
                       .when(this.modelMenuOpen, (el) => el.bg(t.hover))
                       .hover((s) => s.bg(t.hover))
                       .on_click((_e, cx) => {
-                        if (this.modelMenuOpen) {
-                          this.closeModelMenu();
-                        } else {
-                          this.modelMenuOpen = true;
-                          this.pickerOpen = false;
-                          this.sessionMenuOpen = false;
-                          this.refreshModels(cx);
-                        }
+                        if (this.consumeMenuDismissal()) return;
+                        if (this.modelMenuOpen) this.closeModelMenu();
+                        else this.openModelMenu(cx);
                         cx.notify();
                       })
                       .child(
@@ -6293,6 +6793,8 @@ export default class AgentChat extends View {
     const saved = {
       pickerOpen: this.pickerOpen,
       modelMenuOpen: this.modelMenuOpen,
+      modelListOpen: this.modelListOpen,
+      pendingModel: this.pendingModel,
       known: this.known,
       status: this.status,
       rawText: this.rawText,
@@ -6310,6 +6812,7 @@ export default class AgentChat extends View {
       _drawnStatus: this._drawnStatus,
       gitBranch: this.gitBranch,
     };
+    const savedSlider = this.effortSlider?.value() ?? 0;
     const out = [];
     this.pickerOpen = true;
     this.modelMenuOpen = true;
@@ -6326,10 +6829,24 @@ export default class AgentChat extends View {
 
     out.push(
       this.renderAgentPicker(t, monoFont, cx),
-      this.renderModelMenu(t, cx),
       this.renderPendingApprovalActions(t, cx),
       this.renderComposer(t, cx)
     );
+    // The model control has two views: the searchable list and the effort
+    // slider (exercised with a staged model so the slider branch is built).
+    this.modelListOpen = true;
+    out.push(this.renderModelMenu(t, cx));
+    this.modelListOpen = false;
+    this.pendingModel = {
+      app: "opencode",
+      id: "test",
+      label: "Test Model",
+      provider: "Test",
+      entry: { modelID: "test", name: "Test Model", variants: [{ id: "low" }, { id: "medium" }, { id: "high" }] },
+    };
+    this.effortSlider.set_value(50);
+    out.push(this.renderModelMenu(t, cx));
+    this.pendingModel = null;
     out.push(this.renderDrawerOverlay(t, cx));
     this.pickerOpen = false;
     out.push(this.renderDrawerOverlay(t, cx));
@@ -6347,6 +6864,7 @@ export default class AgentChat extends View {
     this.copiedKey = null;
 
     Object.assign(this, saved);
+    this.effortSlider?.set_value(savedSlider);
     return v_flex().children(out.filter(Boolean));
   }
 
