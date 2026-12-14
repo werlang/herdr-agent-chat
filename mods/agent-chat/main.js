@@ -113,13 +113,14 @@ import { currentPromptKey, promptOutline } from "./prompt-outline.js";
 import { remapByEkey, renameRows, shiftedEkeys } from "./frozen-keys.js";
 import { changeTotals, fileDiff, turnTools } from "./change-stats.js";
 import { agentReference } from "./agent-reference.js";
+import { startHandoff } from "./handoff.js";
 
 /** Width of the reading column, in px. */
 const COLUMN = 760;
 
 /** The right-click menu's width and rough height, for placing it inside a row. */
 const CONTEXT_MENU_WIDTH = 280;
-const CONTEXT_MENU_HEIGHT = 76;
+const CONTEXT_MENU_HEIGHT = 107;
 
 /** Turns kept in the initial batch, and added per lazy-load batch. */
 const FEED_WINDOW = 8;
@@ -2818,10 +2819,11 @@ export default class AgentChat extends View {
     this.returnToLive(cx);
   }
 
-  /** Floating menu with the harness's own New and Resume commands, plus Reload. */
+  /** Floating menu for native session commands, handoff, and chat reload. */
   renderSessionMenu(t) {
-    const commands = sessionCommands(agentApp(findAgent(this.terminal)));
-    if (!commands) return null;
+    const agent = findAgent(this.terminal);
+    const commands = sessionCommands(agentApp(agent));
+    if (!agent) return null;
     const enabled = !this.sessionCommandBlocker();
     const item = (kind, label, icon, note, tooltip, itemEnabled, onClick) =>
       h_flex()
@@ -2852,10 +2854,21 @@ export default class AgentChat extends View {
       .p(6)
       .gap(2)
       .bg(t.raised || t.surface)
-      .child(item("new", "New", "plus", commands.new, `New session (${commands.new})`, enabled, (cx) => this.runSession("new", cx)))
-      .child(item("resume", "Resume", "history", commands.resume, `Resume session (${commands.resume})`, enabled, (cx) => this.runSession("resume", cx)))
+      .when(Boolean(commands), (el) => el
+        .child(item("new", "New", "plus", commands.new, `New session (${commands.new})`, enabled, (cx) => this.runSession("new", cx)))
+        .child(item("resume", "Resume", "history", commands.resume, `Resume session (${commands.resume})`, enabled, (cx) => this.runSession("resume", cx))))
+      .child(item("handoff", "Prepare handoff", "corner-up-right", "", "Copy handoff to clipboard", true, (cx) => this.prepareHandoff(cx)))
       .child(div().w_full().h(1).my(4).bg(withAlpha(t.border, "80")))
       .child(item("reload", "Reload", "refresh", "", "Reload the chat view", true, (cx) => this.reloadChat(cx)));
+  }
+
+  /** Starts handoff preparation for the connected agent and copies the result to the clipboard. */
+  prepareHandoff(cx) {
+    this.sessionMenuOpen = false;
+    this.contextMenu = null;
+    cx.notify();
+    if (this.demo || !findAgent(this.terminal)) return;
+    startHandoff(this.terminal, cx);
   }
 
   /** Stops / interrupts the running agent. */
@@ -3198,6 +3211,10 @@ export default class AgentChat extends View {
           "",
           (cx) => this.useContextInComposer(cx)
         )
+      ))
+      .when(!this.demo && Boolean(findAgent(this.terminal)), (el) => el.child(
+        item("ctx-prepare-handoff", "mods/agent-chat/icons/corner-up-right.svg",
+          "Prepare handoff", "", (cx) => this.prepareHandoff(cx))
       ));
   }
 
@@ -6913,7 +6930,7 @@ export default class AgentChat extends View {
                   .flex_none()
                   .items_center()
                   .gap(8)
-                  .when(Boolean(sessionCommands(agentApp(findAgent(this.terminal)))), (el) =>
+                  .when(!this.demo && Boolean(findAgent(this.terminal)), (el) =>
                     el.child(
                       h_flex()
                         .id("composer-session-menu")
@@ -6925,7 +6942,7 @@ export default class AgentChat extends View {
                         .cursor_pointer()
                         .when(this.sessionMenuOpen, (el) => el.bg(t.hover))
                         .hover((s) => s.bg(t.hover))
-                        .tooltip("Session actions (New, Resume) and Reload")
+                        .tooltip("Session actions")
                         .on_click((_e, cx) => {
                           this.sessionMenuOpen = !this.sessionMenuOpen;
                           if (this.sessionMenuOpen) {
