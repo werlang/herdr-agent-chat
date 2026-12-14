@@ -175,7 +175,10 @@ test("two user turns produce exactly two worked groups with their thoughts and t
   );
   assert.deepEqual(groups.map((group) => group.thoughts.length), [2, 2]);
   assert.deepEqual(groups.map((group) => group.tools.length), [2, 2]);
-  assert.deepEqual(groups.map((group) => group.summary), ["Worked for 3s", "Worked for 4s"]);
+  assert.deepEqual(groups.map((group) => group.summary), [
+    "Read 1 file and ran 1 command",
+    "Changed 1 file and searched code 1 time",
+  ]);
   assert.equal(blocks.filter((block) => block.type === "assistant").length, 2);
 });
 

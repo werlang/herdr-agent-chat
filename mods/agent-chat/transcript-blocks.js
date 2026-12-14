@@ -678,14 +678,12 @@ export function formatWorkedFor(ms) {
 }
 
 /**
- * Builds one `tool_group` block. Worked groups always become a group (even for
- * one tool) and carry the "Worked for Xs" label; consecutive-run groups keep
- * the old action summary.
+ * Builds one `tool_group` block for a consecutive run of thoughts and tool calls.
  * @param {Array<object>} tools
- * @param {{workedLabel?: boolean, thoughts?: Array<object>, workedMs?: number|null}} [options]
+ * @param {{thoughts?: Array<object>}} [options]
  * @returns {object}
  */
-function buildToolGroup(tools, { workedLabel = false, thoughts = [], workedMs: workedOverride = null } = {}) {
+function buildToolGroup(tools, { thoughts = [] } = {}) {
   for (const t of tools) {
     const classified = classifyTool(t.name, t.input, t.title);
     t.action = t.action || classified.action;
@@ -693,8 +691,7 @@ function buildToolGroup(tools, { workedLabel = false, thoughts = [], workedMs: w
     t.hasFailure = t.status === "error" || t.status === "failed";
   }
   const groupSummary = summarizeToolGroup(tools);
-  const workedMs =
-    workedOverride == null ? tools.reduce((max, t) => Math.max(max, t.workedMs || 0), 0) : workedOverride;
+  const workedMs = tools.reduce((max, t) => Math.max(max, t.workedMs || 0), 0);
   const thoughtBlocks = thoughts.map((x) => ({
     text: x.text || "",
     status: x.status || "done",
@@ -716,17 +713,8 @@ function buildToolGroup(tools, { workedLabel = false, thoughts = [], workedMs: w
       hasFailure: x.hasFailure,
     })),
     thoughts: thoughtBlocks,
-    summary: workedLabel
-      ? running
-        ? "Working"
-        : workedMs > 0
-        ? `Worked for ${formatWorkedFor(workedMs)}`
-        : "Worked"
-      : groupSummary.summary,
-    // "Ran 3 commands and read 2 files": what a worked section did, shown
-    // beside its duration so the section reads without being opened. Live
-    // clauses ("Running 1 command") while a call in it still runs.
-    activity: workedLabel && tools.length > 0 ? groupSummary.summary : "",
+    summary: groupSummary.summary,
+    activity: "",
     summaryKind: tools.length > 0 ? groupSummary.summaryKind : "thought",
     hasFailure: groupSummary.hasFailure,
     changedFiles: groupSummary.changedFiles,
@@ -735,90 +723,6 @@ function buildToolGroup(tools, { workedLabel = false, thoughts = [], workedMs: w
     turn: tools[0]?.turn ?? thoughtBlocks[0]?.turn ?? undefined,
     durationMs: workedMs || undefined,
   };
-}
-
-/**
- * OpenCode turns start at a user message and run through every following
- * assistant row until the next user message. All thoughts and tool calls of
- * such a turn fold into one "Worked for Xs" section; the turn's assistant text
- * stays outside the section, after it.
- * @param {Array<object>} items
- * @param {boolean} agentWorking
- * @returns {Array<object>}
- */
-function itemsToBlocksByTurn(items, agentWorking) {
-  const out = [];
-  let thoughts = [];
-  let tools = [];
-  let texts = [];
-  /** Assistant row seq → its own worked duration, so a turn sums rows once. */
-  let workedBySeq = new Map();
-
-  const take = (item) =>
-    item.type === "tool" && item.status === "running" && !agentWorking
-      ? { ...item, status: "done" }
-      : item;
-
-  const trackWorked = (item) => {
-    if (item.turn == null) return;
-    const ms = item.workedMs || 0;
-    if (ms > (workedBySeq.get(item.turn) || 0)) workedBySeq.set(item.turn, ms);
-  };
-
-  const finishTurn = () => {
-    const workedMs = [...workedBySeq.values()].reduce((sum, ms) => sum + ms, 0);
-    if (thoughts.length > 0 || tools.length > 0) {
-      const group = buildToolGroup(tools, { workedLabel: true, thoughts, workedMs });
-      out.push(group);
-      const firstReply = texts.findIndex((x) => x.type === "assistant");
-      if (group.changedFiles?.length > 0 && firstReply >= 0) {
-        texts[firstReply] = {
-          ...texts[firstReply],
-          changedFiles: [...new Set(group.changedFiles)],
-          changes: group.changes,
-        };
-      }
-    }
-    for (const text of texts) out.push({ ...text });
-    thoughts = [];
-    tools = [];
-    texts = [];
-    workedBySeq = new Map();
-  };
-
-  for (const item of items) {
-    const it = take(item);
-    if (it.type === "user") {
-      finishTurn();
-      out.push({ ...it });
-      continue;
-    }
-    if (it.type === "assistant") {
-      texts.push(it);
-      trackWorked(it);
-      continue;
-    }
-    // Errors, interruptions and model switches stay in their turn, after the
-    // worked section, instead of splitting it in two.
-    if (it.type === "notice") {
-      texts.push(it);
-      continue;
-    }
-    if (it.type === "thought") {
-      thoughts.push(it);
-      trackWorked(it);
-      continue;
-    }
-    if (it.type === "tool") {
-      tools.push(it);
-      trackWorked(it);
-      continue;
-    }
-    finishTurn();
-    out.push({ ...it });
-  }
-  finishTurn();
-  return collapseConsecutiveNotices(out);
 }
 
 /**
@@ -869,16 +773,14 @@ function collapseConsecutiveNotices(blocks) {
 }
 
 /**
- * Items as feed blocks: runs of tool calls fold into one group, and OpenCode
- * items are grouped by conversation turn: one user message, all following
- * thoughts and tools in one "Worked for Xs" section, assistant text outside.
+ * Converts normalized transcript items from any harness into feed blocks.
+ * Consecutive runs of thoughts and tool calls fold into one section, and
+ * turn-level file changes attach to the last assistant reply of the turn.
  * @param {Array<object>} items
  * @param {boolean} agentWorking
  * @returns {Array<object>}
  */
 export function itemsToBlocks(items, agentWorking) {
-  if (items.some((item) => item.turn != null)) return itemsToBlocksByTurn(items, agentWorking);
-
   const out = [];
   // A run of consecutive thoughts and tool calls: one section, so the feed
   // does not alternate "Thought", "Read", "Thought", "Bash"... line by line.

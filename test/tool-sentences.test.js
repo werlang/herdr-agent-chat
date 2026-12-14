@@ -41,18 +41,19 @@ test("a running clause makes the sentence even below the priority cut", () => {
   assert.match(summarizeToolGroup(tools).summary, /searching the web/);
 });
 
-test("a running worked section says Working, then Worked for its duration", () => {
+test("a running tool group uses present tense, then past tense once done", () => {
   const items = (status) => [
     { type: "user", text: "go", turn: 1 },
+    { type: "thought", text: "checking", status: "done", turn: 2 },
     { type: "tool", name: "bash", input: { command: "ls" }, status, turn: 2, workedMs: 4000 },
     { type: "assistant", text: "ok", turn: 2, workedMs: 4000 },
   ];
   const live = itemsToBlocks(items("running"), true).find((b) => b.type === "tool_group");
-  assert.equal(live.summary, "Working");
-  assert.equal(live.activity, "Running 1 command");
+  assert.equal(live.summary, "Running 1 command");
+  assert.equal(live.status, "running");
   const done = itemsToBlocks(items("done"), false).find((b) => b.type === "tool_group");
-  assert.equal(done.summary, "Worked for 4s");
-  assert.equal(done.activity, "Ran 1 command");
+  assert.equal(done.summary, "Ran 1 command");
+  assert.equal(done.status, "done");
 });
 
 test("Antigravity, Claude and Copilot tool names land in their categories", () => {

@@ -85,7 +85,7 @@ test("OpenCode items carry the assistant turn and its worked duration", () => {
   assert.equal(items.find((item) => item.type === "tool").workedMs, 3000);
 });
 
-test("tool calls from one conversation turn become one Worked for Xs group", () => {
+test("tool calls and thoughts from one turn fold into a unified tool_group", () => {
   const { items } = messageItems(10, "assistant", assistantRow(10));
   const blocks = itemsToBlocks(items, false);
 
@@ -101,12 +101,12 @@ test("tool calls from one conversation turn become one Worked for Xs group", () 
     group.tools.map((tool) => tool.title),
     ["read · a.js", "grep · needle"]
   );
-  assert.equal(group.summary, "Worked for 3s");
+  assert.equal(group.summary, "Read 1 file and searched code 1 time");
   assert.equal(group.turn, 10);
   assert.equal(blocks[1].text, "Done.");
 });
 
-test("a single tool in a turn is still one Worked group", () => {
+test("a single tool in a turn renders as a standalone tool row", () => {
   const data = {
     time: { created: 1000, completed: 2500 },
     content: [toolPart("read", { path: "only.js" })],
@@ -114,12 +114,11 @@ test("a single tool in a turn is still one Worked group", () => {
   const { items } = messageItems(20, "assistant", data);
   const blocks = itemsToBlocks(items, false);
   assert.equal(blocks.length, 1);
-  assert.equal(blocks[0].type, "tool_group");
-  assert.equal(blocks[0].count, 1);
-  assert.equal(blocks[0].summary, "Worked for 1.5s");
+  assert.equal(blocks[0].type, "tool");
+  assert.equal(blocks[0].action, "read");
 });
 
-test("text between tools does not split a turn's Worked section", () => {
+test("text between tools preserves chronological order across harnesses", () => {
   const items = [
     { type: "user", text: "do it" },
     { type: "thought", text: "thinking", turn: 5 },
@@ -129,14 +128,12 @@ test("text between tools does not split a turn's Worked section", () => {
     { type: "assistant", text: "Final answer.", turn: 5 },
   ];
   const blocks = itemsToBlocks(items, false);
-  const groups = blocks.filter((block) => block.type === "tool_group");
-  assert.equal(groups.length, 1);
-  assert.equal(groups[0].count, 2);
-  assert.deepEqual(groups[0].thoughts.map((thought) => thought.text), ["thinking"]);
   assert.deepEqual(
     blocks.map((block) => block.type),
-    ["user", "tool_group", "assistant", "assistant"]
+    ["user", "tool_group", "assistant", "tool", "assistant"]
   );
+  assert.equal(blocks[1].count, 1);
+  assert.deepEqual(blocks[1].thoughts.map((thought) => thought.text), ["thinking"]);
   assert.equal(blocks.at(-1).text, "Final answer.");
 });
 
@@ -271,7 +268,7 @@ test("a failed assistant row keeps its content and adds the error notice after i
   assert.equal(r.hasModel, true);
 });
 
-test("itemsToBlocks keeps a notice after the worked group and gives the group an activity line", () => {
+test("itemsToBlocks keeps a notice in order after the reply", () => {
   const blocks = itemsToBlocks(
     [
       { type: "user", text: "go" },
@@ -281,9 +278,8 @@ test("itemsToBlocks keeps a notice after the worked group and gives the group an
     ],
     false
   );
-  assert.deepEqual(blocks.map((b) => b.type), ["user", "tool_group", "assistant", "notice"]);
-  assert.match(blocks[1].activity, /Ran 1 command/);
-  assert.match(blocks[1].summary, /^Worked for/);
+  assert.deepEqual(blocks.map((b) => b.type), ["user", "tool", "assistant", "notice"]);
+  assert.equal(blocks[1].action, "command");
 });
 
 test("claude-style items fold a run of thoughts and tools into one section, in order", () => {
