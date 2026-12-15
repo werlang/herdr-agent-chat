@@ -109,6 +109,7 @@ import { runSessionCommand, sessionCommands } from "./session-commands.js";
 import { effortIndexFromSlider, resolveEffortIndex, sliderValueForEffort } from "./model-control.js";
 import { AntigravityTranscript } from "./antigravity-transcript.js";
 import { CopilotTranscript } from "./copilot-transcript.js";
+import { copilotModelId, parseCopilotPicker } from "./copilot-models.js";
 import { nextRevealLength, revealStart, REVEAL_STEP_MS } from "./paced-reveal.js";
 import { currentPromptKey, promptOutline } from "./prompt-outline.js";
 import { remapByEkey, renameRows, shiftedEkeys } from "./frozen-keys.js";
@@ -653,6 +654,7 @@ export default class AgentChat extends View {
     this.providers = {}; // providerID → display name
     this.codexModels = [];
     this.agyModels = [];
+    this.copilotModels = [];
     this.agyPendingModel = null;
     this.modelsTerminal = null;
     this.modelsAt = 0;
@@ -5583,6 +5585,8 @@ export default class AgentChat extends View {
       ? this.models.length
       : codexInline
       ? this.codexModels.length
+      : isCopilot
+      ? this.copilotModels.length
       : isAntigravity
       ? agyFamilies.length
       : 0;
@@ -5913,7 +5917,27 @@ export default class AgentChat extends View {
     });
   }
 
+  /**
+   * Reads Copilot's model list by opening its own `/model` picker and
+   * closing it again. Skipped unless the agent is idle or done, so a running
+   * turn is never disturbed.
+   * @param {string} terminal
+   * @param {any} cx
+   * @returns {Promise<Array<{id: string, label: string}>>}
+   */
+  async readCopilotModels(terminal, cx) {
+    if (!["idle", "done"].includes(findAgent(terminal)?.status)) return [];
+    const local = terminalLocalAddress(terminal);
+    await hcOrThrow(["keys", local, ..."/model", "enter"]);
+    await new Promise((resolve) => cx.timer.after(900, resolve));
+    const screen = await hcOrThrow(["read", local, "--lines", "0", "--json"]);
+    const models = parseCopilotPicker(JSON.parse(screen.stdout)?.text || "");
+    await hcOrThrow(["keys", local, "escape"]);
+    return models;
+  }
+
   /** Discovers models for the current terminal, caching successful Codex queries for a minute. */
+
   refreshModels(cx, force = false) {
     const terminal = this.terminal;
     if (this.modelsLoading) return;
@@ -5961,6 +5985,9 @@ export default class AgentChat extends View {
               this.codexCatalogueVersion = { terminal, value: codexAppServerVersion(res.stdout) };
             }
           }
+        } else if (app === "copilot") {
+          const parsed = await this.readCopilotModels(terminal, cx);
+          if (parsed.length > 0) this.copilotModels = parsed;
         } else if (app === "antigravity" || app === "agy") {
           const res = await exec("sh", ["-lc", "agy models 2>/dev/null"], { on });
           if (res.code === 0 && res.stdout.trim()) {
@@ -6527,6 +6554,15 @@ export default class AgentChat extends View {
           (_e, cx) => this.chooseModel("/model", cx)
         ),
       ];
+    } else if (ctx.isCopilot && this.copilotModels.length > 0) {
+      const current = copilotModelId(ctx.currentModelName);
+      modelRows = this.copilotModels
+        .filter((m) => matchesModelQuery(ctx.searchQuery, [m.label, m.id]))
+        .map((m) =>
+          row(`model-${m.id}`, m.label, "", m.id === current, (_e, cx) =>
+            this.pickModel({ app: "native", command: `/model ${m.id}`, id: m.id, label: m.label }, cx)
+          )
+        );
     } else if (ctx.isCopilot) {
       modelRows = [
         row("model-open-native", "Open Copilot /model selector", `Run /model in ${ctx.agentName}`, false, (_e, cx) =>
