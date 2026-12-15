@@ -109,7 +109,12 @@ import { runSessionCommand, sessionCommands } from "./session-commands.js";
 import { effortIndexFromSlider, resolveEffortIndex, sliderValueForEffort } from "./model-control.js";
 import { AntigravityTranscript } from "./antigravity-transcript.js";
 import { CopilotTranscript } from "./copilot-transcript.js";
-import { copilotModelId, parseCopilotPicker } from "./copilot-models.js";
+import {
+  applyCopilotModel,
+  COPILOT_MODEL_DISCOVERY,
+  copilotModelId,
+  parseCopilotModelsResponse,
+} from "./copilot-models.js";
 import { nextRevealLength, revealStart, REVEAL_STEP_MS } from "./paced-reveal.js";
 import { currentPromptKey, promptOutline } from "./prompt-outline.js";
 import { remapByEkey, renameRows, shiftedEkeys } from "./frozen-keys.js";
@@ -655,6 +660,8 @@ export default class AgentChat extends View {
     this.codexModels = [];
     this.agyModels = [];
     this.copilotModels = [];
+    this.copilotSwitching = false;
+    this.copilotModelState = null;
     this.agyPendingModel = null;
     this.modelsTerminal = null;
     this.modelsAt = 0;
@@ -5447,7 +5454,12 @@ export default class AgentChat extends View {
         ? this.transcript
         : null;
       const seen = parseScreenModel(this.rawText, "copilot");
-      return { model: tr?.modelLabel || seen?.model || null, effort: effortLabel(tr?.effort || seen?.effort) };
+      const state = this.copilotModelState?.terminal === this.terminal ? this.copilotModelState : null;
+      const model = seen?.model || state?.model || tr?.modelLabel || null;
+      const stateEffort =
+        state && (!model || copilotModelId(state.model) === copilotModelId(model)) ? state.effort : null;
+      const effort = seen?.effort || stateEffort || tr?.effort || null;
+      return { model, effort: effortLabel(effort) };
     }
     const seen = parseScreenModel(this.rawText, app || "");
     return { model: seen?.model || null, effort: effortLabel(seen?.effort) };
@@ -5594,6 +5606,15 @@ export default class AgentChat extends View {
     const searchQuery = showSearch ? (this.modelSearch?.value() || "").trim() : "";
 
     const ocModel = isOpenCode ? this.currentOpenCodeModel() : null;
+    const currentCopilotId = isCopilot ? copilotModelId(currentModelName) : "";
+    const currentCopilotModel = isCopilot
+      ? this.copilotModels.find(
+          (m) =>
+            m.id === currentCopilotId ||
+            m.label === currentModelName ||
+            (m.id === "auto" && currentCopilotId === "copilot-fusion")
+        ) || null
+      : null;
 
     return {
       agent,
@@ -5617,6 +5638,7 @@ export default class AgentChat extends View {
       showSearch,
       searchQuery,
       ocModel,
+      currentCopilotModel,
     };
   }
 
@@ -5641,7 +5663,8 @@ export default class AgentChat extends View {
       else if (pending.app === "claude-code") ids = (pending.entry?.efforts || []).slice();
       else if (pending.app === "codex") {
         ids = (pending.entry?.supported_reasoning_levels || []).map((l) => l?.effort).filter(Boolean);
-      } else if (pending.app === "antigravity") ids = (pending.family?.efforts || []).slice();
+      } else if (pending.app === "copilot") ids = (pending.entry?.efforts || []).slice();
+      else if (pending.app === "antigravity") ids = (pending.family?.efforts || []).slice();
     } else if (ctx.isOpenCode) {
       ids = ctx.ocModel?.variants?.length
         ? ["default", ...ctx.ocModel.variants.map((v) => v.id)]
@@ -5650,6 +5673,8 @@ export default class AgentChat extends View {
       ids = (ctx.currentClaudeModel?.efforts || []).slice();
     } else if (ctx.isCodex && ctx.codexInline) {
       ids = (ctx.currentCodexModel?.supported_reasoning_levels || []).map((l) => l?.effort).filter(Boolean);
+    } else if (ctx.isCopilot) {
+      ids = (ctx.currentCopilotModel?.efforts || []).slice();
     } else if (ctx.isAntigravity) {
       ids = (ctx.currentAgyFamily?.efforts || []).slice();
     }
@@ -5718,6 +5743,8 @@ export default class AgentChat extends View {
       if (ctx.ocModel) this.switchOpenCodeModel(ctx.ocModel, cx, choice.id === "default" ? null : choice.id);
     } else if (ctx.isCodex) {
       if (ctx.currentCodexModel) this.switchCodexModel(ctx.currentCodexModel, choice.id, cx, true);
+    } else if (ctx.isCopilot) {
+      if (ctx.currentCopilotModel) this.switchCopilotModel(ctx.currentCopilotModel, choice.id, cx);
     } else if (ctx.isAntigravity) {
       const family = ctx.currentAgyFamily;
       const target =
@@ -5760,6 +5787,8 @@ export default class AgentChat extends View {
       this.switchOpenCodeModel(pending.entry, cx, choice.id === "default" ? null : choice.id);
     } else if (pending.app === "codex" && pending.entry) {
       this.switchCodexModel(pending.entry, choice.id, cx);
+    } else if (pending.app === "copilot" && pending.entry) {
+      this.switchCopilotModel(pending.entry, choice.id, cx);
     } else if (pending.app === "antigravity" && pending.family) {
       const target =
         pending.family.variants?.[choice.id] ||
@@ -5815,7 +5844,7 @@ export default class AgentChat extends View {
   beginModelSelection(cx) {
     this.closeModelMenu();
     cx.notify();
-    if (!this.terminal || this.codexSwitching) return false;
+    if (!this.terminal || this.codexSwitching || this.copilotSwitching) return false;
     // Its command would land in the message being typed.
     if (this._sendingAttachments) {
       this.flashNotice("Still attaching files, try again in a moment", cx);
@@ -5918,26 +5947,40 @@ export default class AgentChat extends View {
   }
 
   /**
-   * Reads Copilot's model list by opening its own `/model` picker and
-   * closing it again. Skipped unless the agent is idle or done, so a running
-   * turn is never disturbed.
-   * @param {string} terminal
+   * Applies a session-only Copilot model and/or reasoning effort choice.
+   * @param {object} model Copilot ACP catalogue entry
+   * @param {string|null} effort
    * @param {any} cx
-   * @returns {Promise<Array<{id: string, label: string}>>}
    */
-  async readCopilotModels(terminal, cx) {
-    if (!["idle", "done"].includes(findAgent(terminal)?.status)) return [];
-    const local = terminalLocalAddress(terminal);
-    await hcOrThrow(["keys", local, ..."/model", "enter"]);
-    await new Promise((resolve) => cx.timer.after(900, resolve));
-    const screen = await hcOrThrow(["read", local, "--lines", "0", "--json"]);
-    const models = parseCopilotPicker(JSON.parse(screen.stdout)?.text || "");
-    await hcOrThrow(["keys", local, "escape"]);
-    return models;
+  switchCopilotModel(model, effort, cx) {
+    if (!this.beginModelSelection(cx)) return;
+    const terminal = this.terminal;
+    this.copilotSwitching = true;
+    cx.spawn(async (cx) => {
+      try {
+        const text = await applyCopilotModel({
+          model,
+          effort,
+          wait: (ms) => new Promise((resolve) => cx.timer.after(ms, resolve)),
+          keys: (ks) => hcOrThrow(["keys", terminal, ...ks]),
+          send: (command) => this.sendTextToTerminal(command, { terminal }),
+          read: async () => (await this.readLiveScreen(terminal)) || "",
+        });
+        if (this.terminal === terminal) {
+          this.copilotModelState = { terminal, model: model.label, effort: effort || null };
+          if (text) this.rawText = text;
+          await this.update(cx);
+        }
+      } catch (err) {
+        if (this.terminal === terminal) this.flashNotice(err, cx);
+      } finally {
+        this.copilotSwitching = false;
+        cx.notify();
+      }
+    });
   }
 
-  /** Discovers models for the current terminal, caching successful Codex queries for a minute. */
-
+  /** Discovers models for the current terminal, caching successful queries for a minute. */
   refreshModels(cx, force = false) {
     const terminal = this.terminal;
     if (this.modelsLoading) return;
@@ -5948,7 +5991,11 @@ export default class AgentChat extends View {
     const age = Date.now() - this.modelsAt;
     const app = agentApp(findAgent(terminal));
     if (!app) return;
-    const retryDelay = app === "codex" && this.codexCatalogueVersion?.terminal !== terminal ? 5_000 : 60_000;
+    const retryDelay =
+      (app === "codex" && this.codexCatalogueVersion?.terminal !== terminal) ||
+      (app === "copilot" && this.copilotModels.length === 0)
+        ? 5_000
+        : 60_000;
     if (!force && this.modelsAt && age < retryDelay) return;
     this.modelsLoading = true;
     cx.notify();
@@ -5986,8 +6033,11 @@ export default class AgentChat extends View {
             }
           }
         } else if (app === "copilot") {
-          const parsed = await this.readCopilotModels(terminal, cx);
-          if (parsed.length > 0) this.copilotModels = parsed;
+          const res = await exec("sh", ["-lc", COPILOT_MODEL_DISCOVERY], { on: terminalMachine(terminal), timeout: 15_000 });
+          if (res.code === 0 && res.stdout && terminal === this.terminal) {
+            const parsed = parseCopilotModelsResponse(res.stdout);
+            if (parsed.length > 0) this.copilotModels = parsed;
+          }
         } else if (app === "antigravity" || app === "agy") {
           const res = await exec("sh", ["-lc", "agy models 2>/dev/null"], { on });
           if (res.code === 0 && res.stdout.trim()) {
@@ -6557,16 +6607,24 @@ export default class AgentChat extends View {
     } else if (ctx.isCopilot && this.copilotModels.length > 0) {
       const current = copilotModelId(ctx.currentModelName);
       modelRows = this.copilotModels
-        .filter((m) => matchesModelQuery(ctx.searchQuery, [m.label, m.id]))
-        .map((m) =>
-          row(`model-${m.id}`, m.label, "", m.id === current, (_e, cx) =>
-            this.pickModel({ app: "native", command: `/model ${m.id}`, id: m.id, label: m.label }, cx)
-          )
-        );
+        .filter((m) => matchesModelQuery(ctx.searchQuery, [m.label, m.id, m.description]))
+        .map((m) => {
+          const selected =
+            m.id === current ||
+            m.label === ctx.currentModelName ||
+            (m.id === "auto" && current === "copilot-fusion");
+          return row(`model-${m.id}`, m.label, m.description, selected, (_e, cx) =>
+            this.pickModel({ app: "copilot", id: m.id, label: m.label, provider: "Copilot", entry: m }, cx)
+          );
+        });
     } else if (ctx.isCopilot) {
       modelRows = [
-        row("model-open-native", "Open Copilot /model selector", `Run /model in ${ctx.agentName}`, false, (_e, cx) =>
-          this.chooseModel("/model", cx)
+        row(
+          "model-open-native",
+          "Open Copilot /model selector",
+          this.modelsLoading ? "Discovering models from Copilot…" : `Run /model in ${ctx.agentName}`,
+          false,
+          (_e, cx) => this.chooseModel("/model", cx)
         ),
       ];
     } else {

@@ -1069,13 +1069,37 @@ export function parseScreenModel(text, app = "") {
       .filter((line) => line.trim() !== "")
       .slice(-20)
       .reverse();
+    let model = null;
     for (const raw of footLines) {
       const line = raw.replace(/[│┃▏▕█▌▐|]/g, " ").trim();
       if (!/\/help show help\b/.test(line) && !/\/\s*commands\b/.test(line)) continue;
       const tail = line.split(/\s{2,}/).pop()?.trim();
-      if (tail && tail !== line) return { model: tail, effort: null };
+      if (tail && tail !== line) {
+        model = tail;
+        break;
+      }
     }
-    return null;
+    // Copilot's footer omits reasoning effort, but a session switch prints:
+    // "● Model changed from ... to GitHub Copilot • Claude Haiku 5.5 (high) ...".
+    let effort = null;
+    const changeMatches = [
+      ...clean.matchAll(
+        /Model changed from .+? to [^\n]*?•\s*([^\n(]+?)\s*\((none|minimal|low|medium|high|xhigh|extra high|max)\)/gi
+      ),
+    ];
+    const lastChange = changeMatches[changeMatches.length - 1];
+    if (lastChange) {
+      const changedModel = lastChange[1].trim();
+      const rawEffort = lastChange[2].toLowerCase();
+      const normalized = rawEffort === "extra high" ? "xhigh" : rawEffort;
+      if (!model) {
+        model = changedModel;
+        effort = normalized;
+      } else if (changedModel.toLowerCase() === model.toLowerCase()) {
+        effort = normalized;
+      }
+    }
+    return model || effort ? { model, effort } : null;
   }
 
   // The tail of a terminal screen is mostly blank when the TUI has little
