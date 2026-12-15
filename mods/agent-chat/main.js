@@ -90,6 +90,7 @@ import {
   needsInitialEarlierLoad,
 } from "./transcript-blocks.js";
 import { isLayoutBlockShown, resolvePaneVisibility } from "./pane-visibility.js";
+import { clockFor } from "./working-clock.js";
 import { demoBlocks } from "./demo-blocks.js";
 import { pickBodyFont } from "./body-font.js";
 import { promoteQueuedMessage } from "./steer.js";
@@ -510,9 +511,68 @@ function bodyFont() {
   return bodyFontName;
 }
 
+/**
+ * The "Working · <step> · 1m 12s" line, drawn at the bottom of the feed.
+ * @param {any} t theme
+ * @param {string} label
+ * @param {boolean} spinning
+ */
+function workingBar(t, label, spinning) {
+  return h_flex()
+    .w_full()
+    .justify_center()
+    .child(
+      v_flex()
+        .w_full()
+        .max_w(COLUMN)
+        .px(24)
+        .child(
+          div()
+            .id("working-timeline-row")
+            .w_full()
+            .py(8)
+            .border_b(1)
+            .border_color(withAlpha(t.border, "60"))
+            .child(
+              h_flex()
+                .items_center()
+                .gap(8)
+                .child(
+                  svg("mods/agent-chat/icons/refresh.svg")
+                    .size(12)
+                    .text_color(t.working)
+                    .when(spinning, (el) => el.spin(900))
+                )
+                .child(div().text_size(13).text_color(t.dim).child(label))
+            )
+        )
+    );
+}
+
+/**
+ * The working line as its own retained view. Its once-a-second timer redraws
+ * only this line, never the feed or the composer, and does nothing at all
+ * while the agent is not working (the chat keeps `clock.active` current).
+ */
+class WorkingLine extends View {
+  init(p, cx) {
+    this.clock = clockFor(p?.id);
+    cx.timer.every(1000, (cx) => {
+      if (this.clock.active) cx.notify();
+    });
+  }
+
+  render() {
+    return workingBar(theme(), this.clock.label(Date.now()), this.clock.active);
+  }
+}
+
 export default class AgentChat extends View {
   init(_props, cx) {
     const p = props();
+    this._clockId = `working-${Math.random().toString(36).slice(2)}`;
+    this.workingClock = clockFor(this._clockId);
+    this.workingLine = cx.new(WorkingLine, { id: this._clockId });
     this.terminal = resolveTerminal();
     this.hostTerminal = p?.terminal || null;
     this.followFocused = !p?.terminal;
@@ -963,6 +1023,11 @@ export default class AgentChat extends View {
   async poll(cx) {
     if (this.demo) return;
     const shown = this.isShown();
+    // Plain state for the working line's own timer: no render happens here.
+    this.workingClock.sync(
+      { active: shown && this.status === "working", detail: this.activeDetail, key: this.terminal || "" },
+      Date.now()
+    );
     if (shown !== this._shown) {
       this._shown = shown;
       // Drop the working spinner while hidden: it is a native animation, so
@@ -5187,7 +5252,7 @@ export default class AgentChat extends View {
             el.child(this.renderStickyUserPill(sticky, stickyLabel, t, cx, stickyTop, showOutline ? 44 : 24))
           )
       )
-      .when(this.status === "working", (el) => el.child(this.renderWorkingBar(t)))
+      .when(this.status === "working", (el) => el.child(this.workingLine))
       // Over the feed but outside its viewport.
       .when(showOutline, (el) => el.child(this.renderPromptRail(outline, currentKey, t)))
       .when(Boolean(this.diffView), (el) => el.child(this.renderDiffView(t, monoFont)))
@@ -5220,35 +5285,7 @@ export default class AgentChat extends View {
    */
   renderWorkingBar(t) {
     const label = this.activeDetail ? `Working · ${this.activeDetail}` : "Working...";
-    return h_flex()
-      .w_full()
-      .justify_center()
-      .child(
-        v_flex()
-          .w_full()
-          .max_w(COLUMN)
-          .px(24)
-          .child(
-            div()
-              .id("working-timeline-row")
-              .w_full()
-              .py(8)
-              .border_b(1)
-              .border_color(withAlpha(t.border, "60"))
-              .child(
-                h_flex()
-                  .items_center()
-                  .gap(8)
-                  .child(
-                    svg("mods/agent-chat/icons/refresh.svg")
-                      .size(12)
-                      .text_color(t.working)
-                      .when(this._shown, (el) => el.spin(900))
-                  )
-                  .child(div().text_size(13).text_color(t.dim).child(label))
-              )
-          )
-      );
+    return workingBar(t, label, this._shown);
   }
 
   renderEmptyFeed(t) {
