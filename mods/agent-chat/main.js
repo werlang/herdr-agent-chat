@@ -9214,7 +9214,6 @@ export default class AgentChat extends View {
     out.push(this.renderHandoffView(t, cx));
     this.handoffView = null;
     this.terminal = "t1";
-    out.push(this.renderViewHarnessButton(t));
     out.push(this.renderDrawerOverlay(t, cx));
     this.pickerOpen = false;
     out.push(this.renderDrawerOverlay(t, cx));
@@ -9272,34 +9271,36 @@ export default class AgentChat extends View {
     }
   }
 
-  /** Compact top-right button that peeks the active harness terminal. */
-  renderViewHarnessButton(t) {
-    if (!this.terminal) return null;
-    const harness = this.activeHarness();
-    const label = getHarness(harness)?.label || harness || "harness";
-    const address = this.terminal;
-    return h_flex()
-      .id("chat-view-harness")
-      .absolute()
-      .top(10)
-      .right(12)
-      .items_center()
-      .gap(5)
-      .px(8)
-      .py(4)
-      .rounded(8)
-      .bg(t.raised)
-      .border_1()
-      .border_color(t.border)
-      .cursor_pointer()
-      .hover((s) => s.bg(t.hover))
-      .tooltip(`View harness · ${label} (${address})`)
-      .on_click((_event, cx) => {
-        cx.stop_propagation?.();
-        if (address && address !== "demo") run("terminal.peek", { terminal: address });
-      })
-      .child(svg("mods/agent-chat/icons/eye.svg").size(12).text_color(t.dim))
-      .child(div().text_size(11.5).text_color(t.foreground).child("View harness"));
+  /** Publishes this pane's active harness terminal so pane-plus can peek it. */
+  publishActiveTerminal() {
+    if (this.demo || checking()) return;
+    if (!this._paneId) {
+      const all = panes();
+      const focusedId = focused()?.pane;
+      const focusedChat = focusedId && all.find((x) => x.pane === focusedId && x.mod === "agent-chat");
+      if (focusedChat) {
+        this._paneId = focusedChat.pane;
+      } else {
+        const activeTab = spaces().find((s) => s.active)?.tabs?.find((t) => t.active)?.id;
+        const tabChat = activeTab && all.find((x) => x.tab === activeTab && x.mod === "agent-chat");
+        if (tabChat) this._paneId = tabChat.pane;
+      }
+    }
+    const pane = this._paneId;
+    if (!pane) return;
+    const address = this.terminal && this.terminal !== "demo" ? this.terminal : null;
+    const harness = address ? this.activeHarness() : null;
+    const label = address ? getHarness(harness)?.label || harness || "harness" : null;
+    const sig = address ? `${pane}:${address}:${label}` : `${pane}:`;
+    if (this._publishedTerminalSig === sig) return;
+    this._publishedTerminalSig = sig;
+    try {
+      const prev = shared("agent-chat.activeTerminals") || {};
+      const next = { ...prev };
+      if (address) next[pane] = { terminal: address, harness, label };
+      else delete next[pane];
+      setShared("agent-chat.activeTerminals", next);
+    } catch (_e) {}
   }
 
   /**
@@ -9308,6 +9309,16 @@ export default class AgentChat extends View {
    * @param {any} cx
    */
   async close(cx) {
+    if (!this.demo && this._paneId) {
+      try {
+        const prev = shared("agent-chat.activeTerminals") || {};
+        if (this._paneId in prev) {
+          const next = { ...prev };
+          delete next[this._paneId];
+          setShared("agent-chat.activeTerminals", next);
+        }
+      } catch (_e) {}
+    }
     if (this.demo || !this.conversation) return;
     const owned = ownedTerminals(this.conversation);
     if (owned.length === 0) return;
@@ -9317,6 +9328,7 @@ export default class AgentChat extends View {
   }
 
   render(cx) {
+    this.publishActiveTerminal();
     const t = theme();
     const monoFont = settings().font_family ?? "JetBrains Mono";
 
@@ -9400,7 +9412,6 @@ export default class AgentChat extends View {
       .bg(t.background)
       .child(this.renderFeed(t, monoFont, cx))
       .child(this.renderComposer(t, cx))
-      .when(Boolean(this.terminal), (el) => el.child(this.renderViewHarnessButton(t)))
       // Floating, in the root so it covers the feed instead of shrinking it.
       .when(this.pickerOpen || this.modelMenuOpen || this.sessionMenuOpen, (el) =>
         el.child(this.renderDrawerOverlay(t, cx))
