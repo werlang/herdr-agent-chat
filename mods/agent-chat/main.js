@@ -2687,7 +2687,8 @@ export default class AgentChat extends View {
 
   /** Keeps a clipboard image at the cursor while it is saved to disk. */
   pasteImage(cx) {
-    if (!this.terminal || this.screenChoice()) return;
+    // An agnostic chat has no terminal until its first prompt spawns a harness.
+    if (this.demo || (!this.terminal && !this.agnostic) || this.screenChoice()) return;
     this.pruneAttachments();
     const entry = { kind: "Image", path: this.saveClipboardImage() };
     const n = this.stageAttachment(entry);
