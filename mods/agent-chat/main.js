@@ -1288,6 +1288,7 @@ export default class AgentChat extends View {
       if (address !== "demo") this.agnostic = false;
     }
     this.terminal = address;
+    this._doneReadFor = null;
     this._feedSource = null;
     this.status = "idle";
     const term = terminals().find((t) => t.address === address);
@@ -1528,14 +1529,16 @@ export default class AgentChat extends View {
       if (screen !== null) this.recordLiveScreen(screen, cx);
       const liveAgent = findAgent(this.terminal);
       const reportedStatus = data.why || liveAgent?.status || "idle";
-      const newStatus = resolveReportedStatus(
-        this._liveScreen?.choice?.confirmed
-          ? "blocked"
-          : reportedStatus === "blocked" && terminalQuotaFailure(data.text)
-          ? "error"
-          : reportedStatus,
-        screen,
-        Boolean(this.pendingQuestion())
+      const newStatus = this.normalizeReadStatus(
+        resolveReportedStatus(
+          this._liveScreen?.choice?.confirmed
+            ? "blocked"
+            : reportedStatus === "blocked" && terminalQuotaFailure(data.text)
+            ? "error"
+            : reportedStatus,
+          screen,
+          Boolean(this.pendingQuestion())
+        )
       );
       if (this._lastText === data.text && this.status === newStatus) return;
       if (gen !== this._generation) return;
@@ -1701,13 +1704,13 @@ export default class AgentChat extends View {
     const quota = (isAntigravity || isCodex) && reportedStatus !== "working"
       ? terminalQuotaFailure(screenText)
       : null;
-    const nextStatus = resolveReportedStatus(
+    const nextStatus = this.normalizeReadStatus(resolveReportedStatus(
       this._liveScreen?.choice?.confirmed
         ? "blocked"
         : quota && reportedStatus === "blocked" ? "error" : reportedStatus,
       screenText,
       Boolean(this.pendingQuestion(result?.blocks))
-    );
+    ));
     if (!result) {
       // A temporarily busy store still owns the feed. The terminal's status remains live.
       if (nextStatus !== this.status) {
@@ -9421,20 +9424,43 @@ export default class AgentChat extends View {
    * both panes are known, so focusing a terminal cannot strand the user there.
    * @param {any} cx
    */
+  /** Maps a locally acknowledged `done` turn to `idle` until the agent leaves `done`. */
+  normalizeReadStatus(status) {
+    if (status === "done" && this._doneReadFor === this.terminal) return "idle";
+    if (status !== "done" && this._doneReadFor === this.terminal) this._doneReadFor = null;
+    return status;
+  }
+
+  /**
+   * Marks the connected terminal as read when Herdr reports it as `done`.
+   * Clears the local/published `done` status immediately (including for
+   * background terminals with no pane of their own) and, when the terminal has
+   * a pane, briefly focuses it and restores focus to the chat pane.
+   * @param {any} cx
+   */
   markTerminalRead(cx) {
     const myPane = this._paneId;
-    if (!this.terminal || !myPane || this.demoMode || this._markingRead) return;
+    if (!this.terminal || !myPane || this.demo || this._markingRead) return;
     const agent = agents().find((a) => a.address === this.terminal);
-    if (agent?.status !== "done") return;
+    if (agent?.status !== "done" && this.status !== "done") return;
+
+    this._doneReadFor = this.terminal;
+    if (this.status === "done") {
+      this.status = "idle";
+      this.publishActiveTerminal();
+      cx.notify();
+    }
+
+    if (agent?.status !== "done" || !panes().some((p) => p.terminal === this.terminal)) return;
 
     this._markingRead = true;
     try {
       run("pane.focus", { terminal: this.terminal });
       run("pane.focus", { pane: myPane });
-      cx.timer(20, (tcx) => {
+      cx.timer.after(20, () => {
         this._markingRead = false;
         if (focused()?.pane === myPane && !this.inputFocused) this.handle.focus();
-        tcx.notify();
+        cx.notify();
       });
     } catch {
       this._markingRead = false;
