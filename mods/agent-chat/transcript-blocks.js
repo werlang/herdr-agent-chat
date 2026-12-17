@@ -1,6 +1,7 @@
 // Pure helper functions for formatting and structuring transcript data into chat blocks.
 
 import { summarizeChanges, merge as mergeChanges } from "./change-stats.js";
+import { unwrapHandoffPrompt } from "./portable-handoff.js";
 
 /** Longest tool output kept per call; the rest is cut with a note. */
 export const MAX_DETAIL = 4000;
@@ -546,6 +547,8 @@ export function annotateRows(blocks, previous = null) {
         if (wrapped.from) b.from = wrapped.from;
         b.text = wrapped.text;
       }
+      const handoff = unwrapHandoffPrompt(b.text);
+      if (handoff.hasHandoff) b.text = handoff.prompt;
       if (old && old.text === b.text) {
         b.lineCount = old.lineCount;
         b.isLong = old.isLong;
@@ -1313,6 +1316,8 @@ export function estimateBlockHeight(block, expandedSet, columnWidth = 760) {
     }
     return h;
   }
+
+  if (block.type === "seam") return 46;
 
   if (block.type === "notice") {
     if (block.tone === "warning" || block.tone === "error") {
