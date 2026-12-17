@@ -1,4 +1,12 @@
 import { unwrapHc } from "./transcript-blocks.js";
+import { unwrapHandoffPrompt } from "./portable-handoff.js";
+
+/** User prompt text with any panel/handoff envelope removed. */
+function cleanUserText(text) {
+  const wrapped = unwrapHc(text);
+  const inner = wrapped?.text ?? text;
+  return unwrapHandoffPrompt(inner).prompt;
+}
 
 /**
  * Identifies a submitted prompt across the image markers and attachment
@@ -8,7 +16,7 @@ export function submittedPrompt(text) {
   const wrapped = unwrapHc(text);
   let media = 0;
   let markers = 0;
-  const body = (wrapped?.text ?? text)
+  const body = cleanUserText(wrapped?.text ?? text)
     .replace(/\[Image #?\d+\]/gi, () => { markers++; return " "; })
     .replace(/🖼\uFE0F?\s+(\d+)\s+(?:images?|files?)\s*$/u, (_, count) => {
       media = Number(count);
@@ -23,7 +31,7 @@ export function submittedPrompt(text) {
 export function newUserTurns(previous, current) {
   const old = previous.filter((block) => block.type === "user");
   const turns = current.filter((block) => block.type === "user");
-  const prompts = (blocks) => blocks.map(({ text }) => unwrapHc(text)?.text ?? text);
+  const prompts = (blocks) => blocks.map(({ text }) => cleanUserText(text));
   const before = prompts(old);
   const after = prompts(turns);
   let anchor = -1;
