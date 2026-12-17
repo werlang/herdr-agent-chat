@@ -637,6 +637,29 @@ export default class AgentChat extends View {
     this.followFocused = Boolean(followedTerminal) && !explicitTerminal;
     this.hostTerminal = p?.terminal || null;
     this._paneId = p?.pane || null;
+    if (!this.demo && !this._paneId && this.agnostic && !checking()) {
+      const allPanes = panes();
+      const isStandaloneChat = (x) =>
+        x.mod === "agent-chat" && !allPanes.some((other) => other.tab === x.tab && other.terminal);
+      const focusedId = focused()?.pane;
+      const focusedChat = focusedId && allPanes.find((x) => x.pane === focusedId && isStandaloneChat(x));
+      if (focusedChat) {
+        this._paneId = focusedChat.pane;
+      } else {
+        const activeTab = activeSpace?.tabs?.find((t) => t.active)?.id;
+        const tabChat = activeTab && allPanes.find((x) => x.tab === activeTab && isStandaloneChat(x));
+        if (tabChat) this._paneId = tabChat.pane;
+      }
+    }
+    if (this.agnostic && !this.terminal && this._paneId && !checking()) {
+      try {
+        const saved = shared("agent-chat.activeTerminals")?.[this._paneId];
+        if (saved?.terminal && terminals().some((t) => t.address === saved.terminal)) {
+          this.terminal = saved.terminal;
+          this.agnostic = false;
+        }
+      } catch (_e) {}
+    }
     this.layoutBlock = p?.layoutBlock || null;
     this.gitBranch = "";
     this.blocks = [];
@@ -9426,35 +9449,42 @@ export default class AgentChat extends View {
     } catch (_e) {}
   }
 
-  /** Publishes this pane's active harness terminal so pane-plus can peek it. */
+  /** Publishes this pane's active harness terminal so pane-plus and reloads can restore it. */
   publishActiveTerminal() {
     if (this.demo || checking()) return;
     if (!this._paneId) {
       const all = panes();
+      const matches = (x) =>
+        x.mod === "agent-chat" &&
+        (this.hostTerminal
+          ? all.some((other) => other.tab === x.tab && other.terminal === this.hostTerminal)
+          : !all.some((other) => other.tab === x.tab && other.terminal));
       const focusedId = focused()?.pane;
-      const focusedChat = focusedId && all.find((x) => x.pane === focusedId && x.mod === "agent-chat");
+      const focusedChat = focusedId && all.find((x) => x.pane === focusedId && matches(x));
       if (focusedChat) {
         this._paneId = focusedChat.pane;
       } else {
         const activeTab = spaces().find((s) => s.active)?.tabs?.find((t) => t.active)?.id;
-        const tabChat = activeTab && all.find((x) => x.tab === activeTab && x.mod === "agent-chat");
+        const tabChat = activeTab && all.find((x) => x.tab === activeTab && matches(x));
         if (tabChat) this._paneId = tabChat.pane;
       }
     }
     const pane = this._paneId;
     if (!pane) return;
     const address = this.terminal && this.terminal !== "demo" ? this.terminal : null;
-    const harness = address ? this.activeHarness() : null;
-    const label = address ? getHarness(harness)?.label || harness || "harness" : null;
-    const sig = address ? `${pane}:${address}:${label}` : `${pane}:`;
+    if (!address) return;
+    const harness = this.activeHarness();
+    const label = getHarness(harness)?.label || harness || "harness";
+    const conversationId = this.conversation?.id || null;
+    const sig = `${pane}:${address}:${label}:${conversationId || ""}`;
     if (this._publishedTerminalSig === sig) return;
     this._publishedTerminalSig = sig;
     try {
       const prev = shared("agent-chat.activeTerminals") || {};
-      const next = { ...prev };
-      if (address) next[pane] = { terminal: address, harness, label };
-      else delete next[pane];
-      setShared("agent-chat.activeTerminals", next);
+      setShared("agent-chat.activeTerminals", {
+        ...prev,
+        [pane]: { terminal: address, harness, label, conversationId },
+      });
     } catch (_e) {}
   }
 
