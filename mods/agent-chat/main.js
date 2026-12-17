@@ -617,6 +617,9 @@ class WorkingLine extends View {
   }
 }
 
+/** Standalone agent-chat pane IDs already claimed by a live view instance. */
+const claimedStandalonePanes = new Set();
+
 export default class AgentChat extends View {
   init(_props, cx) {
     const p = props();
@@ -637,20 +640,10 @@ export default class AgentChat extends View {
     this.followFocused = Boolean(followedTerminal) && !explicitTerminal;
     this.hostTerminal = p?.terminal || null;
     this._paneId = p?.pane || null;
-    if (!this.demo && !this._paneId && this.agnostic && !checking()) {
-      const allPanes = panes();
-      const isStandaloneChat = (x) =>
-        x.mod === "agent-chat" && !allPanes.some((other) => other.tab === x.tab && other.terminal);
-      const focusedId = focused()?.pane;
-      const focusedChat = focusedId && allPanes.find((x) => x.pane === focusedId && isStandaloneChat(x));
-      if (focusedChat) {
-        this._paneId = focusedChat.pane;
-      } else {
-        const activeTab = activeSpace?.tabs?.find((t) => t.active)?.id;
-        const tabChat = activeTab && allPanes.find((x) => x.tab === activeTab && isStandaloneChat(x));
-        if (tabChat) this._paneId = tabChat.pane;
-      }
-    }
+    // A standalone agnostic chat has no pane id until it is drawn: Herdr hands
+    // a mod pane only its layout props. It binds in `bindVisiblePane` on its
+    // first on-screen render, never here, because every hidden copy would
+    // otherwise guess the active pane and restore the same conversation.
     if (this.agnostic && !this.terminal && this._paneId && !checking()) {
       try {
         const saved = shared("agent-chat.activeTerminals")?.[this._paneId];
@@ -9449,26 +9442,46 @@ export default class AgentChat extends View {
     } catch (_e) {}
   }
 
+  /**
+   * Binds an unbound standalone chat pane on its first on-screen render and
+   * restores its saved terminal/conversation after a mod reload.
+   */
+  bindVisiblePane(cx) {
+    if (this.demo || checking() || this._paneId) return;
+    const all = panes();
+    const matches = (x) =>
+      x.mod === "agent-chat" &&
+      !claimedStandalonePanes.has(x.pane) &&
+      (this.hostTerminal
+        ? all.some((other) => other.tab === x.tab && other.terminal === this.hostTerminal)
+        : !all.some((other) => other.tab === x.tab && other.terminal));
+    const focusedId = focused()?.pane;
+    const focusedChat = focusedId && all.find((x) => x.pane === focusedId && matches(x));
+    let bound = focusedChat?.pane || null;
+    if (!bound) {
+      const activeTab = spaces().find((s) => s.active)?.tabs?.find((t) => t.active)?.id;
+      const tabChat = activeTab && all.find((x) => x.tab === activeTab && matches(x));
+      bound = tabChat?.pane || null;
+    }
+    if (!bound) return;
+    this._paneId = bound;
+    if (!this.hostTerminal) claimedStandalonePanes.add(bound);
+    if (this.agnostic && !this.terminal) {
+      try {
+        const saved = shared("agent-chat.activeTerminals")?.[bound];
+        if (saved?.terminal && terminals().some((t) => t.address === saved.terminal)) {
+          this.terminal = saved.terminal;
+          this.agnostic = false;
+          this.restoreConversation(cx);
+          this.update(cx);
+        }
+      } catch (_e) {}
+    }
+  }
+
   /** Publishes this pane's active harness terminal so pane-plus and reloads can restore it. */
   publishActiveTerminal() {
     if (this.demo || checking()) return;
-    if (!this._paneId) {
-      const all = panes();
-      const matches = (x) =>
-        x.mod === "agent-chat" &&
-        (this.hostTerminal
-          ? all.some((other) => other.tab === x.tab && other.terminal === this.hostTerminal)
-          : !all.some((other) => other.tab === x.tab && other.terminal));
-      const focusedId = focused()?.pane;
-      const focusedChat = focusedId && all.find((x) => x.pane === focusedId && matches(x));
-      if (focusedChat) {
-        this._paneId = focusedChat.pane;
-      } else {
-        const activeTab = spaces().find((s) => s.active)?.tabs?.find((t) => t.active)?.id;
-        const tabChat = activeTab && all.find((x) => x.tab === activeTab && matches(x));
-        if (tabChat) this._paneId = tabChat.pane;
-      }
-    }
     const pane = this._paneId;
     if (!pane) return;
     const address = this.terminal && this.terminal !== "demo" ? this.terminal : null;
@@ -9495,6 +9508,7 @@ export default class AgentChat extends View {
    */
   async close(cx) {
     if (!this.demo && this._paneId) {
+      claimedStandalonePanes.delete(this._paneId);
       try {
         const prev = shared("agent-chat.activeTerminals") || {};
         if (this._paneId in prev) {
@@ -9513,6 +9527,7 @@ export default class AgentChat extends View {
   }
 
   render(cx) {
+    this.bindVisiblePane(cx);
     this.publishActiveTerminal();
     const t = theme();
     const monoFont = settings().font_family ?? "JetBrains Mono";
