@@ -4729,16 +4729,15 @@ export default class AgentChat extends View {
 
     if (block.type === "spacer") return div().w_full().h(block.size);
     if (block.type === "seam") {
-      const fromLabel =
-        block.fromModel || getHarness(block.fromHarness)?.label || block.fromHarness || "Previous harness";
-      const toLabel = block.toModel || getHarness(block.toHarness)?.label || block.toHarness || "Next harness";
-      const actionButton = (id, label, tooltip, onClick) =>
+      const fromLabel = this.seamEndpointLabel(block.fromHarness, block.fromModel) || "Previous harness";
+      const toLabel = this.seamEndpointLabel(block.toHarness, block.toModel) || "Next harness";
+      const actionButton = (id, icon, label, tooltip, onClick) =>
         h_flex()
           .id(id)
+          .h(26)
           .items_center()
-          .gap(4)
-          .px(8)
-          .py(3)
+          .gap(5)
+          .px(9)
           .rounded(6)
           .bg(t.raised)
           .border_1()
@@ -4750,7 +4749,8 @@ export default class AgentChat extends View {
             cx.stop_propagation?.();
             onClick(event, cx);
           })
-          .child(div().text_size(10.5).text_color(t.dim).child(label));
+          .child(svg(`mods/agent-chat/icons/${icon}.svg`).size(12).text_color(t.dim))
+          .child(div().text_size(11.5).font_medium().text_color(t.foreground).child(label));
       return column(
         v_flex()
           .w_full()
@@ -4793,6 +4793,7 @@ export default class AgentChat extends View {
                 el.child(
                   actionButton(
                     `seam-peek-${block.id || block.fromTerminal}`,
+                    "eye",
                     `Peek ${block.fromTerminal}`,
                     `View ${block.fromTerminal} in Herdr`,
                     () => {
@@ -4806,6 +4807,7 @@ export default class AgentChat extends View {
               .child(
                 actionButton(
                   `seam-handoff-${block.id || block.fromTerminal || "handoff"}`,
+                  "corner-up-right",
                   "Handoff",
                   block.handoffPath || "View handoff digest",
                   (_event, cx) => {
@@ -6102,14 +6104,23 @@ export default class AgentChat extends View {
       );
   }
 
+  /** One end of a harness switch seam, naming both the harness and its model. */
+  seamEndpointLabel(harness, model) {
+    const harnessLabel = getHarness(harness)?.label || harness || "";
+    const modelLabel = String(model || "").trim();
+    if (harnessLabel && modelLabel && modelLabel !== harnessLabel) {
+      return `${harnessLabel} · ${modelLabel}`;
+    }
+    return modelLabel || harnessLabel;
+  }
+
   /** The lightweight handoff digest/path overlay opened from a seam row. */
   renderHandoffView(t, cx) {
     const seam = this.handoffView;
     if (!seam) return null;
     const monoFont = settings().font_family ?? "JetBrains Mono";
-    const fromLabel =
-      seam.fromModel || getHarness(seam.fromHarness)?.label || seam.fromHarness || "Previous harness";
-    const toLabel = seam.toModel || getHarness(seam.toHarness)?.label || seam.toHarness || "Next harness";
+    const fromLabel = this.seamEndpointLabel(seam.fromHarness, seam.fromModel) || "Previous harness";
+    const toLabel = this.seamEndpointLabel(seam.toHarness, seam.toModel) || "Next harness";
     const preview = seam.digestPreview || "No digest preview recorded.";
     return div()
       .id("chat-handoff-view")
