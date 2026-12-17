@@ -3055,6 +3055,15 @@ export default class AgentChat extends View {
       cx.notify();
       return;
     }
+    const switchingHarness = Boolean(
+      this.terminal &&
+        this.stagedSelection?.harness &&
+        normalizeHarnessId(this.stagedSelection.harness) !== this.activeHarness()
+    );
+    if (this.terminal && this.status === "working" && this.sendMode === "queue" && !switchingHarness) {
+      this.enqueueMessage(val, cx);
+      return;
+    }
     if (this.shouldRoutePrompt()) {
       const selection = this.stagedSelection;
       const context = [...this.draftContext];
