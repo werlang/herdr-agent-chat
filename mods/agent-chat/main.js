@@ -9489,14 +9489,19 @@ export default class AgentChat extends View {
     const harness = this.activeHarness();
     const label = getHarness(harness)?.label || harness || "harness";
     const conversationId = this.conversation?.id || null;
-    const sig = `${pane}:${address}:${label}:${conversationId || ""}`;
+    // While this chat is on screen its own resolved status (blocked prompts
+    // settled against the live screen, quota errors, etc.) is the freshest
+    // source for the Agents panel. Hidden chats fall back to the live terminal
+    // status there instead of publishing a stale snapshot.
+    const status = this.isShown() ? this.status : null;
+    const sig = `${pane}:${address}:${label}:${conversationId || ""}:${status || ""}`;
     if (this._publishedTerminalSig === sig) return;
     this._publishedTerminalSig = sig;
     try {
       const prev = shared("agent-chat.activeTerminals") || {};
       setShared("agent-chat.activeTerminals", {
         ...prev,
-        [pane]: { terminal: address, harness, label, conversationId },
+        [pane]: { terminal: address, harness, label, conversationId, status },
       });
     } catch (_e) {}
   }
