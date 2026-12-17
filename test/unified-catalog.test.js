@@ -1,12 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  RECENT_SELECTION_LIMIT,
   catalogCacheKey,
   discoverHarnessModels,
   groupCatalogForPicker,
   readCatalogCache,
   readLastSelection,
+  readRecentSelections,
+  recentCatalogEntries,
   refreshCatalog,
+  rememberRecentSelection,
   resolveInitialSelection,
   writeLastSelection,
 } from "../mods/agent-chat/unified-catalog.js";
@@ -696,4 +700,123 @@ test("resolveInitialSelection falls back to the first available entry otherwise"
       effort: "default",
     }
   );
+});
+
+test("writeLastSelection records recent selections newest first, per machine", async () => {
+  const storage = memoryStorage();
+  assert.deepEqual(await readRecentSelections(storage, "local"), []);
+
+  await writeLastSelection(storage, "local", {
+    harness: "claude-code",
+    modelId: "opus",
+    effort: "high",
+  });
+  await writeLastSelection(storage, "rpi5", {
+    harness: "codex",
+    modelId: "gpt-6.2-sol",
+    effort: "ultra",
+  });
+  await writeLastSelection(storage, "local", {
+    harness: "opencode",
+    modelId: "deepseek-v4.1-flash",
+    providerID: "opencode-go",
+    effort: "max",
+  });
+
+  const localRecent = await readRecentSelections(storage, "local");
+  assert.deepEqual(
+    localRecent.map(({ harness, modelId, providerID, effort }) => ({
+      harness,
+      modelId,
+      providerID,
+      effort,
+    })),
+    [
+      { harness: "opencode", modelId: "deepseek-v4.1-flash", providerID: "opencode-go", effort: "max" },
+      { harness: "claude-code", modelId: "opus", providerID: null, effort: "high" },
+    ]
+  );
+  assert.ok(localRecent[0].usedAt >= localRecent[1].usedAt);
+
+  // Using the same harness/model/provider again moves it to the front with
+  // the latest effort instead of duplicating the row.
+  await writeLastSelection(storage, "local", {
+    harness: "claude-code",
+    modelId: "opus",
+    effort: "low",
+  });
+  const reordered = await readRecentSelections(storage, "local");
+  assert.deepEqual(
+    reordered.map(({ harness, modelId, effort }) => ({ harness, modelId, effort })),
+    [
+      { harness: "claude-code", modelId: "opus", effort: "low" },
+      { harness: "opencode", modelId: "deepseek-v4.1-flash", effort: "max" },
+    ]
+  );
+
+  assert.deepEqual(
+    (await readRecentSelections(storage, "rpi5")).map(({ harness, modelId }) => ({ harness, modelId })),
+    [{ harness: "codex", modelId: "gpt-6.2-sol" }]
+  );
+  assert.deepEqual(
+    (await readRecentSelections(storage, "other")).map(({ harness, modelId }) => ({ harness, modelId })),
+    []
+  );
+});
+
+test("recent selections are capped and seeded from a pre-existing last selection", async () => {
+  const storage = memoryStorage();
+  await writeLastSelection(storage, "local", { harness: "claude-code", modelId: "seeded", effort: "high" });
+  // Drop the recent list to mimic data stored before recents existed.
+  for (const key of [...storage.map.keys()]) {
+    if (key.includes("recentSelections")) storage.map.delete(key);
+  }
+  const seeded = await readRecentSelections(storage, "local");
+  assert.deepEqual(seeded, [
+    { harness: "claude-code", modelId: "seeded", providerID: null, effort: "high", usedAt: 0 },
+  ]);
+
+  await rememberRecentSelection(storage, "local", { harness: "codex", modelId: "newest", providerID: null, effort: "low" });
+  for (let i = 0; i < RECENT_SELECTION_LIMIT + 3; i += 1) {
+    await rememberRecentSelection(storage, "local", {
+      harness: "claude-code",
+      modelId: `model-${i}`,
+      providerID: null,
+      effort: "high",
+    });
+  }
+  const recent = await readRecentSelections(storage, "local");
+  assert.equal(recent.length, RECENT_SELECTION_LIMIT);
+  assert.equal(recent[0].modelId, `model-${RECENT_SELECTION_LIMIT + 2}`);
+  assert.equal(recent.some((item) => item.modelId === "seeded"), false);
+
+  storage.map.set("agent-chat.recentSelections.v1.local", {
+    selections: [{ harness: "", modelId: "bad" }, { harness: "codex", modelId: "ok" }, null],
+  });
+  assert.deepEqual(
+    (await readRecentSelections(storage, "local")).map(({ harness, modelId }) => ({ harness, modelId })),
+    [{ harness: "codex", modelId: "ok" }]
+  );
+});
+
+test("recentCatalogEntries maps recent selections to catalog entries with last effort", async () => {
+  const catalog = await fullCatalog();
+  const recent = [
+    { harness: "opencode", modelId: "deepseek-v4.1-flash", providerID: "opencode-go", effort: "MAX" },
+    { harness: "claude-code", modelId: "retired-model", providerID: null, effort: "high" },
+    { harness: "codex", modelId: "gpt-6.2-sol", providerID: null, effort: "not-a-level" },
+    { harness: "dirigible", modelId: "blimp", providerID: null, effort: "high" },
+    { harness: "claude-code", modelId: "opus", providerID: null, effort: null },
+  ];
+  const mapped = recentCatalogEntries(catalog.entries, recent);
+  assert.deepEqual(
+    mapped.map(({ entry, effort }) => ({ key: entry.key, effort })),
+    [
+      { key: "opencode:opencode-go:deepseek-v4.1-flash", effort: "max" },
+      { key: "codex::gpt-6.2-sol", effort: null },
+      { key: "claude-code::opus", effort: null },
+    ]
+  );
+  assert.deepEqual(recentCatalogEntries(catalog.entries, []), []);
+  assert.deepEqual(recentCatalogEntries([], recent), []);
 });

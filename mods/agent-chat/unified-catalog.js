@@ -26,6 +26,10 @@ const CLAUDE_MODEL_DISCOVERY =
 const DEFAULT_HARNESS_IDS = HARNESSES.map((harness) => harness.id);
 const CACHE_KEY_PREFIX = "agent-chat.modelCatalog.v1";
 const SELECTION_KEY_PREFIX = "agent-chat.lastSelection.v1";
+const RECENT_KEY_PREFIX = "agent-chat.recentSelections.v1";
+
+/** How many recently used selections the picker keeps per machine. */
+export const RECENT_SELECTION_LIMIT = 6;
 
 /** Cache key for one machine; empty/null means local. */
 function machineKeyOf(machineKey) {
@@ -45,6 +49,31 @@ export function catalogCacheKey(machineKey) {
 /** Storage key holding a machine's last selection. */
 function selectionStorageKey(machineKey) {
   return `${SELECTION_KEY_PREFIX}.${machineKeyOf(machineKey)}`;
+}
+
+/** Storage key holding a machine's recently used selections. */
+function recentStorageKey(machineKey) {
+  return `${RECENT_KEY_PREFIX}.${machineKeyOf(machineKey)}`;
+}
+
+/** Stable identity of a harness/model/provider selection. */
+function selectionIdentity(selection) {
+  return `${selection.harness}|${selection.providerID || ""}|${selection.modelId}`;
+}
+
+/** Normalizes one persisted recent selection; null when incomplete. */
+function normalizeRecentSelection(stored) {
+  if (!stored || typeof stored !== "object") return null;
+  const harness = normalizeHarnessId(stored.harness);
+  const modelId = stored.modelId === undefined || stored.modelId === null ? "" : String(stored.modelId);
+  if (!harness || !modelId) return null;
+  return {
+    harness,
+    modelId,
+    providerID: stored.providerID ? String(stored.providerID) : null,
+    effort: stored.effort ? String(stored.effort) : null,
+    usedAt: typeof stored.usedAt === "number" && Number.isFinite(stored.usedAt) ? stored.usedAt : 0,
+  };
 }
 
 /** Reads a JSON object from a sync or async `{ get }` storage. */
@@ -490,7 +519,104 @@ export async function writeLastSelection(storage, machineKey, selection) {
     effort: selection.effort ? String(selection.effort) : null,
   };
   await writeStored(storage, selectionStorageKey(machineKey), payload);
+  await rememberRecentSelection(storage, machineKey, payload);
   return payload;
+}
+
+/**
+ * Reads a machine's recently used selections, newest first. An upgraded
+ * machine that has only a last selection seeds the list with it.
+ * @param {{ get: Function }} storage
+ * @param {string|null} [machineKey]
+ * @returns {Promise<Array<{ harness: string, modelId: string, providerID: string|null, effort: string|null, usedAt: number }>>}
+ */
+export async function readRecentSelections(storage, machineKey) {
+  const stored = await readStored(storage, recentStorageKey(machineKey));
+  const rawList = Array.isArray(stored?.selections) ? stored.selections : [];
+  const seen = new Set();
+  const recent = [];
+  for (const item of rawList) {
+    const selection = normalizeRecentSelection(item);
+    if (!selection) continue;
+    const identity = selectionIdentity(selection);
+    if (seen.has(identity)) continue;
+    seen.add(identity);
+    recent.push(selection);
+  }
+  if (recent.length === 0) {
+    const last = await readLastSelection(storage, machineKey);
+    if (last) recent.push({ ...last, usedAt: 0 });
+  }
+  return recent.slice(0, RECENT_SELECTION_LIMIT);
+}
+
+/**
+ * Moves a used selection to the front of a machine's recent list, replacing
+ * an earlier use of the same harness/model/provider and keeping the newest
+ * {@link RECENT_SELECTION_LIMIT} entries.
+ * @param {{ get: Function, set: Function }} storage
+ * @param {string|null} [machineKey]
+ * @param {{ harness: string, modelId: string, providerID?: string|null, effort?: string|null }} selection
+ * @returns {Promise<Array<{ harness: string, modelId: string, providerID: string|null, effort: string|null, usedAt: number }>>}
+ */
+export async function rememberRecentSelection(storage, machineKey, selection) {
+  const record = normalizeRecentSelection({
+    harness: selection?.harness,
+    modelId: selection?.modelId,
+    providerID: selection?.providerID,
+    effort: selection?.effort,
+    usedAt: Date.now(),
+  });
+  if (!record) return readRecentSelections(storage, machineKey);
+  const existing = await readRecentSelections(storage, machineKey);
+  const identity = selectionIdentity(record);
+  const next = [record, ...existing.filter((item) => selectionIdentity(item) !== identity)].slice(
+    0,
+    RECENT_SELECTION_LIMIT
+  );
+  await writeStored(storage, recentStorageKey(machineKey), { selections: next });
+  return next;
+}
+
+/**
+ * Maps recent selections to current catalog entries, newest first. Entries
+ * no longer in the catalog (retired model, uninstalled harness) are skipped;
+ * each result carries the effort last used when the model still supports it.
+ * @param {Array<object>} entries normalized catalog entries
+ * @param {Array<object>} recent recent selections, newest first
+ * @returns {Array<{ entry: object, effort: string|null }>}
+ */
+export function recentCatalogEntries(entries, recent) {
+  const byIdentity = new Map();
+  for (const entry of Array.isArray(entries) ? entries : []) {
+    if (!entry || typeof entry !== "object" || String(entry.id ?? "") === "") continue;
+    const harness = normalizeHarnessId(entry.harness);
+    if (!harness) continue;
+    const identity = selectionIdentity({
+      harness,
+      providerID: entry.providerID ? String(entry.providerID) : null,
+      modelId: String(entry.id),
+    });
+    if (!byIdentity.has(identity)) byIdentity.set(identity, entry);
+  }
+  const out = [];
+  const seen = new Set();
+  for (const raw of Array.isArray(recent) ? recent : []) {
+    const selection = normalizeRecentSelection(raw);
+    if (!selection) continue;
+    const identity = selectionIdentity(selection);
+    if (seen.has(identity)) continue;
+    const entry = byIdentity.get(identity);
+    if (!entry) continue;
+    seen.add(identity);
+    const efforts = Array.isArray(entry.efforts) ? entry.efforts : [];
+    const wanted = selection.effort ? selection.effort.toLowerCase() : "";
+    const effort = wanted
+      ? efforts.find((id) => String(id).toLowerCase() === wanted) ?? null
+      : null;
+    out.push({ entry, effort: effort ? String(effort) : null });
+  }
+  return out;
 }
 
 /** Accepts a catalog as cache object or plain entries array. */

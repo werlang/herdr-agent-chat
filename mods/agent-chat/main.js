@@ -128,6 +128,8 @@ import {
   groupCatalogForPicker,
   readLastSelection,
   writeLastSelection,
+  readRecentSelections,
+  recentCatalogEntries,
   resolveInitialSelection,
 } from "./unified-catalog.js";
 import {
@@ -646,6 +648,8 @@ export default class AgentChat extends View {
     this.catalogLoadedFor = undefined;
     this.catalogAt = 0;
     this.catalogLoading = false;
+    /** Recently used harness/model selections for this machine, newest first. */
+    this.recentSelections = [];
     /** The unified picker's staged (not yet applied) selection. */
     this.stagedSelection = null;
     this._selectionTouched = false;
@@ -1016,6 +1020,8 @@ export default class AgentChat extends View {
         const cached = await readCatalogCache(storage, machine);
         if (this.catalogMachine() !== machine) return;
         this.catalog = cached;
+        this.recentSelections = await readRecentSelections(storage, machine);
+        if (this.catalogMachine() !== machine) return;
         if (this.agnostic && !this.stagedSelection && !this._selectionTouched) {
           const initial = await resolveInitialSelection({
             storage,
@@ -1083,6 +1089,20 @@ export default class AgentChat extends View {
         if (this.catalogMachine() === machine) this.catalogLoading = false;
         cx.notify();
       }
+    });
+  }
+
+  /** Re-reads this machine's recently used selections for the model list. */
+  loadRecentSelections(cx, machine = this.catalogMachine()) {
+    if (this.demo || checking()) return;
+    const storage = this.catalogStorage();
+    cx.spawn(async (cx) => {
+      try {
+        const recent = await readRecentSelections(storage, machine);
+        if (this.catalogMachine() !== machine) return;
+        this.recentSelections = recent;
+      } catch (_e) {}
+      cx.notify();
     });
   }
 
@@ -3509,6 +3529,7 @@ export default class AgentChat extends View {
         this.bootStatus = null;
         if (attachmentSend) this._sendingTexts.delete(attachmentSend);
         if (delivered) this.pruneAttachments();
+        this.loadRecentSelections(cx);
         cx.notify();
       }
     });
@@ -6633,6 +6654,7 @@ export default class AgentChat extends View {
     this.sessionMenuOpen = false;
     if (this.unifiedPickerEnabled()) {
       const machine = this.catalogMachine();
+      this.loadRecentSelections(cx, machine);
       if (this.catalogLoadedFor !== machine) this.initUnifiedCatalog(cx);
       else this.refreshUnifiedCatalog(cx, false);
     } else {
@@ -6683,11 +6705,18 @@ export default class AgentChat extends View {
   }
 
   /** Stages a model from the unified list (no command, API call, or spawn yet). */
-  stageUnifiedEntry(entry, cx) {
+  stageUnifiedEntry(entry, cx, preferredEffort = null) {
     const base = selectionFromEntry(entry);
     if (!base) return;
+    const wantedEffort = preferredEffort
+      ? (entry.efforts || []).find(
+          (id) => String(id).toLowerCase() === String(preferredEffort).toLowerCase()
+        )
+      : null;
     const previous = this.currentUnifiedSelection();
-    if (
+    if (wantedEffort) {
+      base.effort = String(wantedEffort);
+    } else if (
       previous &&
       previous.harness === base.harness &&
       previous.modelId === base.modelId &&
@@ -7635,6 +7664,46 @@ export default class AgentChat extends View {
         .when(selected, (el) => el.child(svg("mods/agent-chat/icons/check.svg").size(13).text_color(t.accent)));
 
     const modelRows = [];
+    const recent = query
+      ? []
+      : recentCatalogEntries(this.catalog?.entries || [], this.recentSelections || []);
+    if (recent.length > 0) {
+      modelRows.push(
+        div()
+          .px(10)
+          .pt(6)
+          .pb(2)
+          .child(
+            h_flex()
+              .items_center()
+              .gap(6)
+              .child(svg("mods/agent-chat/icons/history.svg").size(12).text_color(t.dim))
+              .child(div().text_size(10.5).font_semibold().text_color(t.dim).child("RECENT"))
+          )
+      );
+      for (const { entry, effort } of recent) {
+        const harness = normalizeHarnessId(entry.harness) || entry.harness;
+        const harnessLabel = getHarness(harness)?.label || entry.harnessLabel || harness;
+        const provider =
+          entry.providerName && entry.providerName !== harnessLabel ? entry.providerName : null;
+        const note = [harnessLabel, provider, entry.id !== entry.label ? entry.id : null]
+          .filter(Boolean)
+          .join(" · ");
+        const selected = Boolean(
+          selection &&
+            normalizeHarnessId(selection.harness) === harness &&
+            String(selection.modelId || "") === String(entry.id) &&
+            (selection.providerID || null) === (entry.providerID || null)
+        );
+        const id = `model-recent-${harness}-${entry.providerID || "none"}-${entry.id}`;
+        modelRows.push(
+          row(id, entry.label || entry.id, note, selected, (_e, cx) =>
+            this.stageUnifiedEntry(entry, cx, effort)
+          )
+        );
+      }
+      modelRows.push(div().mx(4).my(4).h(1).bg(withAlpha(t.border, "80")));
+    }
     for (const group of groups) {
       const program =
         this.known.find(
@@ -9186,6 +9255,10 @@ export default class AgentChat extends View {
       effort: "high",
     };
     this.effortSlider.set_value(50);
+    this.recentSelections = [
+      { harness: "codex", modelId: "gpt-5.4", providerID: null, effort: "high", usedAt: 2 },
+      { harness: "claude-code", modelId: "opus", providerID: null, effort: "medium", usedAt: 1 },
+    ];
     out.push(this.renderUnifiedEffortControl(t, cx));
     out.push(this.renderUnifiedModelList(t, cx, 420));
     this.pendingSwitch = {
