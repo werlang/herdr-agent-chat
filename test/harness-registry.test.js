@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import test from "node:test";
 import {
   HARNESSES,
@@ -77,6 +78,8 @@ test("detectInstalledHarnesses runs one shell command and orders installed canon
   assert.deepEqual(calls[0].options, { on: null });
   const script = calls[0].args[1];
   assert.ok(script.includes("command -v"));
+  const syntax = spawnSync("sh", ["-n", "-c", script], { encoding: "utf8" });
+  assert.equal(syntax.status, 0, `detection script must be valid sh: ${syntax.stderr}`);
   for (const bin of ["claude", "codex", "opencode", "copilot", "agy"]) {
     assert.ok(script.includes(bin), `detection script should check ${bin}`);
   }

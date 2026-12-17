@@ -95,7 +95,7 @@ const DETECT_COMMAND = [
   `[ -n "$p" ] && printf '%s\\t%s\\n' "$b" "$p"`,
   `done`,
   `exit 0`,
-].join("; ");
+].join("\n");
 
 /**
  * Checks which harness binaries are installed on the target machine (`on`).
