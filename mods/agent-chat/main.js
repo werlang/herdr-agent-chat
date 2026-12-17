@@ -3420,6 +3420,9 @@ export default class AgentChat extends View {
     const previousRef = this.agentReferenceLine();
     const fromLabel = this.selectionHarnessLabel({ harness: this.activeHarness() });
     const toLabel = this.selectionHarnessLabel(selection);
+    if (!before.terminal || (before.agnostic && (before.blocks?.length || 0) === 0)) {
+      this.autoRenameTab(prompt);
+    }
     this._routingPrompt = true;
     cx.spawn(async (cx) => {
       let delivered = false;
@@ -9396,6 +9399,31 @@ export default class AgentChat extends View {
     } catch {
       this._markingRead = false;
     }
+  }
+
+  /** Auto-renames this tab from the first prompt when it still has a default title. */
+  autoRenameTab(prompt) {
+    if (this.demo || checking() || this._tabAutoRenamed) return;
+    const raw = String(prompt || "")
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find(Boolean);
+    if (!raw) return;
+    const clean = raw.replace(/\s+/g, " ");
+    const title = clean.length > 42 ? `${clean.slice(0, 41).trimEnd()}…` : clean;
+    this.publishActiveTerminal();
+    const myPane = this._paneId ? panes().find((p) => p.pane === this._paneId) : null;
+    if (!myPane?.tab) return;
+    const tab = spaces().flatMap((s) => s.tabs || []).find((t) => t.id === myPane.tab);
+    const currentName = String(tab?.name || "").trim();
+    if (currentName && currentName !== "Agent Chat" && !/^tb\d+$/.test(currentName)) {
+      this._tabAutoRenamed = true;
+      return;
+    }
+    this._tabAutoRenamed = true;
+    try {
+      run("tab.rename", { id: myPane.tab, name: title });
+    } catch (_e) {}
   }
 
   /** Publishes this pane's active harness terminal so pane-plus can peek it. */
