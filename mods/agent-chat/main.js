@@ -5044,8 +5044,20 @@ export default class AgentChat extends View {
     const chevron = svg(open ? "mods/agent-chat/icons/chevron-down.svg" : "mods/agent-chat/icons/chevron-right.svg")
       .size(11)
       .text_color(t.dim);
-    const detailBox = (text) =>
-      div()
+    const detailBox = (text) => {
+      const content =
+        typeof text === "string"
+          ? text
+          : text && typeof text === "object"
+            ? (() => {
+                try {
+                  return JSON.stringify(text, null, 2) ?? String(text);
+                } catch (_e) {
+                  return String(text);
+                }
+              })()
+            : String(text ?? "");
+      return div()
         .w_full()
         .mt(6)
         .p(12)
@@ -5055,7 +5067,8 @@ export default class AgentChat extends View {
         .line_height("18px")
         .font_family(monoFont)
         .text_color(t.dim)
-        .child(text);
+        .child(content);
+    };
     // Thinking is reasoning, not a reply: a bounded, scrollable panel, drawn
     // dimmer than a reply. Its text is Markdown (models write `**headings**`),
     // so it goes through the same renderer instead of showing raw asterisks.

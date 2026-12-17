@@ -22,12 +22,26 @@ export function textOf(content) {
 
 /**
  * Clips long text to MAX_DETAIL characters, appending a note with omitted count.
- * @param {string} text
+ * Non-string values (e.g. structured tool output objects) are serialized to a string
+ * so downstream GPUI text children always receive a string.
+ * @param {unknown} text
  * @returns {string}
  */
 export function clip(text) {
   if (!text) return "";
-  return text.length > MAX_DETAIL ? `${text.slice(0, MAX_DETAIL)}\n… (${text.length - MAX_DETAIL} more characters)` : text;
+  let str;
+  if (typeof text === "string") {
+    str = text;
+  } else if (typeof text === "object") {
+    try {
+      str = JSON.stringify(text, null, 2) ?? String(text);
+    } catch (_e) {
+      str = String(text);
+    }
+  } else {
+    str = String(text);
+  }
+  return str.length > MAX_DETAIL ? `${str.slice(0, MAX_DETAIL)}\n… (${str.length - MAX_DETAIL} more characters)` : str;
 }
 
 /**

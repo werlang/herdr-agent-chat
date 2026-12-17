@@ -254,3 +254,10 @@ test("itemsToBlocks collapses consecutive retry/duplicate error notices", () => 
   assert.strictEqual(blocks[2].text, "Different error");
   assert.strictEqual(blocks[2].count, undefined);
 });
+
+test("clip serializes non-string tool details to strings", () => {
+  assert.strictEqual(clip({ error: "boom", code: 500 }), '{\n  "error": "boom",\n  "code": 500\n}');
+  assert.strictEqual(clip(42), "42");
+  assert.strictEqual(clip(null), "");
+  assert.strictEqual(clip(undefined), "");
+});
