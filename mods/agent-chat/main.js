@@ -800,6 +800,7 @@ export default class AgentChat extends View {
     this.effortSlider.on("change", (_value, cx) => {
       if (!this.modelMenuOpen || this._syncingSlider) return;
       this._effortDragging = true;
+      this._effortMoved = true;
       cx.notify();
     });
     this.effortSlider.on("release", (value, cx) => {
@@ -6932,6 +6933,15 @@ export default class AgentChat extends View {
     this.commitEffortIndex(effortIndexFromSlider(value, options.length), cx);
   }
 
+  /**
+   * A plain click on the thumb (a press with no drag) applies the stop it
+   * shows, as a release on the track does. A drag already committed on release.
+   */
+  clickEffortThumb(index, cx) {
+    if (this._effortMoved) return;
+    this.commitEffortIndex(index, cx);
+  }
+
   /** Applies one effort stop, from the slider release or a tick label. */
   commitEffortIndex(index, cx) {
     const unified = this.unifiedPickerEnabled();
@@ -7486,6 +7496,18 @@ export default class AgentChat extends View {
                       .bg(t.accent)
                       .border_2()
                       .border_color(t.raised)
+                      .child(
+                        // A SliderThumb drops on_click / on_mouse_down: only plain
+                        // elements get input listeners. A transparent child
+                        // catches the click, while mouse-down still bubbles to
+                        // the thumb so dragging stays native.
+                        div()
+                          .size_full()
+                          .on_mouse_down("left", () => {
+                            this._effortMoved = false;
+                          })
+                          .on_click((_e, cx) => this.clickEffortThumb(index, cx))
+                      )
                   )
               )
           )
@@ -7961,6 +7983,18 @@ export default class AgentChat extends View {
                       .bg(t.accent)
                       .border_2()
                       .border_color(t.raised)
+                      .child(
+                        // A SliderThumb drops on_click / on_mouse_down: only plain
+                        // elements get input listeners. A transparent child
+                        // catches the click, while mouse-down still bubbles to
+                        // the thumb so dragging stays native.
+                        div()
+                          .size_full()
+                          .on_mouse_down("left", () => {
+                            this._effortMoved = false;
+                          })
+                          .on_click((_e, cx) => this.clickEffortThumb(index, cx))
+                      )
                   )
               )
           )
