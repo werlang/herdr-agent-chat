@@ -915,6 +915,7 @@ export default class AgentChat extends View {
     this.probeFileEditor(cx);
     this._shown = this.isShown();
     if (this._shown) this.update(cx);
+    else this.publishActiveTerminal();
     if (this._shown && !this.modelMenuOpen && !this.pickerOpen) {
       cx.timer.after(50, () => {
         if (this.isShown() && !this.modelMenuOpen && !this.pickerOpen) {
@@ -1437,9 +1438,15 @@ export default class AgentChat extends View {
       // Drop the working spinner while hidden: it is a native animation, so
       // leaving it on keeps the window painting for a pane nobody sees.
       cx.notify();
-      // Watches are shared by every mod (64 at once): a hidden chat gives its
-      // slot back, and the next read once shown watches again.
-      if (!shown) this.syncTranscriptWatch(cx, null);
+      if (!shown) {
+        // Watches are shared by every mod (64 at once): a hidden chat gives its
+        // slot back, and the next read once shown watches again.
+        this.syncTranscriptWatch(cx, null);
+        // A hidden chat does not render, so publish the null status fallback
+        // here; otherwise its last snapshot (often "working") stays in the
+        // Agents panel until the pane is shown again.
+        this.publishActiveTerminal();
+      }
     }
     if (!shown) {
       // Queued messages should still dispatch when the agent finishes while this tab is hidden.
