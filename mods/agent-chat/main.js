@@ -1899,6 +1899,16 @@ export default class AgentChat extends View {
     try {
       const saved = shared("agent-chat.scrollState")?.[this.terminal];
       if (!saved || saved.pinned || (!(saved.scrollFromBottom > 0) && !(saved.scrollY >= 0))) return false;
+      const { maxScroll } = this.currentFeedLayout();
+      const restoredY = Number.isFinite(saved.scrollY)
+        ? saved.scrollY
+        : maxScroll - (saved.scrollFromBottom || 0);
+      const scrollY = Math.max(0, Math.min(maxScroll, restoredY));
+      const scrollFromBottom = Math.max(0, maxScroll - scrollY);
+      // Do not restore a frozen reading window when the feed fits on screen or
+      // is already at the bottom; otherwise new replies stay hidden with no
+      // scroll room to unfreeze.
+      if (maxScroll <= 12 || scrollFromBottom <= 12) return false;
       // The frozen window copies the rows: they must hold whole replies.
       this.finishReveal();
       const count = Math.max(FEED_WINDOW, saved.windowCount || FEED_WINDOW);
@@ -1908,12 +1918,8 @@ export default class AgentChat extends View {
       this.pinned = false;
       this.hasPending = false;
       this._drawnStatus = this.status;
-      const { maxScroll } = this.currentFeedLayout();
-      const restoredY = Number.isFinite(saved.scrollY)
-        ? saved.scrollY
-        : maxScroll - (saved.scrollFromBottom || 0);
-      this.scrollY = Math.max(0, Math.min(maxScroll, restoredY));
-      this.scrollFromBottom = Math.max(0, maxScroll - this.scrollY);
+      this.scrollY = scrollY;
+      this.scrollFromBottom = scrollFromBottom;
       return true;
     } catch (_e) {
       return false;
@@ -1958,6 +1964,11 @@ export default class AgentChat extends View {
     if (this.pinned) {
       this.scrollY = maxScroll;
       this.scrollFromBottom = 0;
+    } else if (maxScroll === 0) {
+      // Content now fits in the viewport, so there is no scroll room left to
+      // reach the bottom manually; return to the live tail.
+      this.returnToLive(cx, { restoreTerminal: false });
+      return;
     } else {
       this.scrollY = Math.max(0, Math.min(maxScroll, this.scrollY || 0));
       this.scrollFromBottom = Math.max(0, maxScroll - this.scrollY);
@@ -2467,10 +2478,18 @@ export default class AgentChat extends View {
    */
   scrollFeedBy(deltaUpPx, cx) {
     if (!deltaUpPx) return;
+    const { start, maxScroll } = this.currentFeedLayout();
+    const canLoadEarlier =
+      start > 0 ||
+      Boolean(this.transcript?.hasEarlier) ||
+      (!this.transcript?.path && !this.transcript?.sessionId && !this._cliExhausted && !this.demo);
+    // Scrolling up on a feed that fits in the viewport with no earlier batches
+    // must not freeze the reading window, or new replies will queue off-screen
+    // with no scroll room to unpin.
+    if (deltaUpPx > 0 && maxScroll === 0 && !canLoadEarlier) return;
     if (deltaUpPx > 0 && !this.readingBlocks) {
       this.startReading(cx);
     }
-    const { start, maxScroll } = this.currentFeedLayout();
     const nextY = Math.max(0, Math.min(maxScroll, (this.scrollY || 0) - deltaUpPx));
     this.scrollY = nextY;
     this.scrollFromBottom = Math.max(0, maxScroll - nextY);
@@ -6455,7 +6474,7 @@ export default class AgentChat extends View {
               .on_size_change((size, cx) => this.onContentResize(size, cx))
               .children(children)
           )
-          .when(!this.pinned && this.scrollFromBottom > 12, (el) => el.child(this.renderScrollPill(t, cx)))
+          .when(!this.pinned && (this.scrollFromBottom > 12 || this.hasPending), (el) => el.child(this.renderScrollPill(t, cx)))
           .when(sticky && stickyLabel, (el) =>
             el.child(this.renderStickyUserPill(sticky, stickyLabel, t, cx, stickyTop, showOutline ? 44 : 24))
           )
