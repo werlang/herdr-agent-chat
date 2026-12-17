@@ -50,6 +50,7 @@ import {
   checking,
   shared,
   setShared,
+  notify,
   appHome,
   readTextFile,
   watchFolder,
@@ -121,6 +122,34 @@ import { remapByEkey, renameRows, shiftedEkeys } from "./frozen-keys.js";
 import { changeTotals, fileDiff, turnTools } from "./change-stats.js";
 import { agentReference } from "./agent-reference.js";
 import { startHandoff } from "./handoff.js";
+import {
+  readCatalogCache,
+  refreshCatalog,
+  groupCatalogForPicker,
+  readLastSelection,
+  writeLastSelection,
+  resolveInitialSelection,
+} from "./unified-catalog.js";
+import {
+  createConversation,
+  promoteTerminalConversation,
+  appendGeneration,
+  composeConversationBlocks,
+  ownedTerminals,
+  saveConversation,
+  loadConversation,
+  findConversationByTerminal,
+} from "./conversation-store.js";
+import { getHarness, normalizeHarnessId } from "./harness-registry.js";
+import { unwrapHandoffPrompt } from "./portable-handoff.js";
+import {
+  activeGeneration as activeGenerationOf,
+  cancelPendingSwitch,
+  closeOwnedTerminals,
+  pendingSwitchReady,
+  routePrompt,
+  selectionFromEntry,
+} from "./harness-router.js";
 
 /** Width of the reading column, in px. */
 const COLUMN = 760;
@@ -407,6 +436,17 @@ function changesKey(b) {
  */
 function sameBlockContent(a, b) {
   if (a.type !== b.type) return false;
+  if (b.type === "seam") {
+    return (
+      a.fromHarness === b.fromHarness &&
+      a.fromModel === b.fromModel &&
+      a.toHarness === b.toHarness &&
+      a.toModel === b.toModel &&
+      a.fromTerminal === b.fromTerminal &&
+      a.handoffPath === b.handoffPath &&
+      a.digestPreview === b.digestPreview
+    );
+  }
   if (b.type === "tool_group") {
     if (a.tools.length !== b.tools.length) return false;
     for (let i = 0; i < b.tools.length; i++) {
@@ -470,11 +510,13 @@ function assignKeys(blocks, previous) {
       continue;
     }
     const body =
-      b.type === "tool_group"
-        ? b.tools.map((x) => `${x.title}|${x.status}|${x.action ?? ""}|${x.detail ?? ""}`).join("\n") +
-          `|${b.summary ?? ""}|${b.summaryKind ?? ""}|` +
-          (b.thoughts || []).map((x) => `${x.status}|${x.text}`).join("\n")
-        : `${b.text ?? ""}|${b.title ?? ""}|${b.action ?? ""}|${b.detail ?? ""}|${b.status ?? ""}|${b.duration ?? ""}|${changesKey(b)}`;
+      b.type === "seam"
+        ? `seam|${b.id ?? ""}|${b.fromHarness ?? ""}|${b.fromModel ?? ""}|${b.toHarness ?? ""}|${b.toModel ?? ""}|${b.fromTerminal ?? ""}|${b.handoffPath ?? ""}|${b.digestPreview ?? ""}`
+        : b.type === "tool_group"
+          ? b.tools.map((x) => `${x.title}|${x.status}|${x.action ?? ""}|${x.detail ?? ""}`).join("\n") +
+            `|${b.summary ?? ""}|${b.summaryKind ?? ""}|` +
+            (b.thoughts || []).map((x) => `${x.status}|${x.text}`).join("\n")
+          : `${b.text ?? ""}|${b.title ?? ""}|${b.action ?? ""}|${b.detail ?? ""}|${b.status ?? ""}|${b.duration ?? ""}|${changesKey(b)}`;
     b.key = `${b.ekey}:${contentHash(body)}`;
   }
   return blocks;
@@ -579,13 +621,42 @@ export default class AgentChat extends View {
     this._clockId = `working-${Math.random().toString(36).slice(2)}`;
     this.workingClock = clockFor(this._clockId);
     this.workingLine = cx.new(WorkingLine, { id: this._clockId });
-    this.terminal = resolveTerminal();
+    const activeSpace = spaces().find((sp) => sp.active) || null;
+    this.machine = activeSpace?.machine ?? null;
+    this.cwd = activeSpace?.folder || "";
+    this.demo = p?.demo ? String(p.demo) : null;
+    // Without a target terminal (explicit or found by follow-focused), open
+    // as a harness-agnostic conversation that spawns only on the first prompt.
+    const wantsFollow = !this.demo && p?.followFocused !== false && p?.agnostic !== true;
+    const explicitTerminal = !this.demo ? p?.terminal || null : null;
+    const followedTerminal = wantsFollow ? resolveTerminal() : null;
+    this.agnostic = !this.demo && !explicitTerminal && !followedTerminal;
+    this.terminal = explicitTerminal || followedTerminal;
+    this.followFocused = Boolean(followedTerminal) && !explicitTerminal;
     this.hostTerminal = p?.terminal || null;
-    this.followFocused = !p?.terminal;
     this._paneId = p?.pane || null;
     this.layoutBlock = p?.layoutBlock || null;
     this.gitBranch = "";
     this.blocks = [];
+    /** The active generation's live blocks; `blocks` may include frozen history and seams. */
+    this.activeBlocks = [];
+    this.conversation = null;
+    /** Cached unified model catalog for the conversation's machine. */
+    this.catalog = { updatedAt: null, installed: [], byHarness: {}, entries: [] };
+    this.catalogLoadedFor = undefined;
+    this.catalogAt = 0;
+    this.catalogLoading = false;
+    /** The unified picker's staged (not yet applied) selection. */
+    this.stagedSelection = null;
+    this._selectionTouched = false;
+    /** A cross-harness switch waiting for a busy harness (`pendingSwitch.js` shape). */
+    this.pendingSwitch = null;
+    /** Status/blocked banner while a new harness boots. */
+    this.bootStatus = null;
+    /** The seam whose handoff overlay is open, or null. */
+    this.handoffView = null;
+    this._routingPrompt = false;
+    this._storage = null;
     this.activeDetail = "";
     this.status = "idle";
     this.inputFocused = false;
@@ -740,10 +811,9 @@ export default class AgentChat extends View {
       } catch (_e) {}
     });
 
-    // `props.demo` ("opencode" | "claude" | "preview") shows a fixed
+    // `props.demo` ("opencode" | "claude" | "preview" | "multi") shows a fixed
     // conversation that uses every element, with no agent behind it. See
     // demo-blocks.js.
-    this.demo = p?.demo ? String(p.demo) : null;
     // `props.probe` (inspection): `agent-chat.up` / `agent-chat.down` scroll
     // the feed by 300px (`up3`: 900px), `agent-chat.top` pages to the start,
     // and every command writes what the sticky pill and the prompt rail show
@@ -752,8 +822,17 @@ export default class AgentChat extends View {
     if (this.demo) {
       this.terminal = "demo";
       this.followFocused = false;
-      const demoStyle = this.demo === "claude" ? "claude" : this.demo === "preview" ? "preview" : "opencode";
+      this.agnostic = false;
+      const demoStyle =
+        this.demo === "claude"
+          ? "claude"
+          : this.demo === "preview"
+            ? "preview"
+            : this.demo === "multi"
+              ? "multi"
+              : "opencode";
       this.setBlocks(assignKeys(demoBlocks(demoStyle, p?.part ?? null), []));
+      this.activeBlocks = this.blocks;
       this.windowStart = Math.max(0, this.blocks.length - FEED_WINDOW);
       // `props.expand` opens every group, thought and tool call up front.
       if (p?.expand) {
@@ -763,12 +842,19 @@ export default class AgentChat extends View {
           (b.thoughts || []).forEach((_x, i) => this.expanded.add(`${b.ekey}:thought${i}`));
         }
       }
+    } else if (this.agnostic) {
+      this.conversation = createConversation({ machine: this.machine, cwd: this.cwd });
+      this.setBlocks([]);
     }
 
     // `herdr-app check` calls init() only to validate the view tree; skip
     // background spawns and timers so no tasks are left stranded on reload.
     if (checking()) return;
 
+    if (!this.demo) {
+      if (this.terminal) this.restoreConversation(cx);
+      this.initUnifiedCatalog(cx);
+    }
     this.primeScreenModel(cx);
     if (!this.demo && !p?.probe) this.listenForFileContext(cx);
 
@@ -778,7 +864,8 @@ export default class AgentChat extends View {
       this.modelMenuOpen = true;
       this.modelListOpen = p.open === "models";
       this.syncEffortSlider();
-      this.refreshModels(cx);
+      if (this.unifiedPickerEnabled()) this.refreshUnifiedCatalog(cx, true);
+      else this.refreshModels(cx);
     } else if (p?.open === "agent") {
       this.pickerOpen = true;
     } else if (p?.open === "session") {
@@ -816,6 +903,265 @@ export default class AgentChat extends View {
     }
     cx.timer.every(1000, (cx) => this.poll(cx));
     cx.timer.every(15000, (cx) => this.probeFileEditor(cx));
+  }
+
+  /** Shared storage adapter for the unified catalog, selection and conversations. */
+  catalogStorage() {
+    if (!this._storage) {
+      this._storage = {
+        get: (key) => {
+          try {
+            return shared(key);
+          } catch (_e) {
+            return null;
+          }
+        },
+        set: (key, value) => {
+          try {
+            setShared(key, value);
+          } catch (_e) {}
+        },
+      };
+    }
+    return this._storage;
+  }
+
+  /** The machine whose catalog and conversations this view uses (`null` = local). */
+  catalogMachine() {
+    const activeSpace = spaces().find((sp) => sp.active) || null;
+    if (this.conversation && this.conversation.machine !== undefined && this.conversation.machine !== null) {
+      return this.conversation.machine;
+    }
+    return terminalMachine(this.terminal) ?? this.machine ?? activeSpace?.machine ?? null;
+  }
+
+  /** Whether the unified harness-agnostic picker is active (not in demo/check mode). */
+  unifiedPickerEnabled() {
+    return !this.demo && !checking();
+  }
+
+  /** The normalized harness of the active generation/terminal, or "". */
+  activeHarness() {
+    if (this.demo) return "claude-code";
+    const gen = activeGenerationOf(this.conversation);
+    if (gen?.harness && this.conversation && (!this.terminal || gen.terminal === this.terminal)) {
+      return normalizeHarnessId(gen.harness);
+    }
+    if (this.terminal) {
+      const app = agentApp(findAgent(this.terminal));
+      if (app) return normalizeHarnessId(app);
+    }
+    if (gen?.harness) return normalizeHarnessId(gen.harness);
+    if (this.stagedSelection?.harness) return normalizeHarnessId(this.stagedSelection.harness);
+    return "";
+  }
+
+  /** Adds harness/model display labels to a selection from catalog or saved memory. */
+  selectionWithLabels(selection) {
+    if (!selection) return null;
+    const harness = normalizeHarnessId(selection.harness);
+    const meta = getHarness(harness);
+    const entry = this.findCatalogEntry({ ...selection, harness });
+    if (entry) {
+      const base = selectionFromEntry(entry);
+      const effort =
+        selection.effort !== undefined && selection.effort !== null
+          ? selection.effort
+          : base.effort;
+      return { ...base, effort: effort ?? null };
+    }
+    const modelId = selection.modelId ?? null;
+    return {
+      harness,
+      modelId,
+      modelLabel:
+        selection.modelLabel ||
+        (modelId ? prettyModel(String(modelId)) || String(modelId) : ""),
+      providerID: selection.providerID ?? null,
+      providerName: selection.providerName || selection.providerID || null,
+      harnessLabel: meta?.label || selection.harnessLabel || harness,
+      effort: selection.effort ?? null,
+    };
+  }
+
+  /** Finds one catalog entry matching a selection's harness/model/provider. */
+  findCatalogEntry(selection) {
+    if (!selection) return null;
+    const entries = Array.isArray(this.catalog?.entries) ? this.catalog.entries : [];
+    const harness = normalizeHarnessId(selection.harness);
+    return (
+      entries.find((entry) => {
+        if (normalizeHarnessId(entry.harness) !== harness) return false;
+        if (selection.modelId && String(entry.id) !== String(selection.modelId)) return false;
+        if (
+          selection.providerID !== undefined &&
+          selection.providerID !== null &&
+          (entry.providerID || null) !== selection.providerID
+        ) {
+          return false;
+        }
+        return true;
+      }) || null
+    );
+  }
+
+  /** Reads the cached catalog immediately and refreshes it in the background. */
+  initUnifiedCatalog(cx) {
+    if (this.demo || checking()) return;
+    const machine = this.catalogMachine();
+    const storage = this.catalogStorage();
+    this.catalogLoadedFor = machine;
+    cx.spawn(async (cx) => {
+      try {
+        const cached = await readCatalogCache(storage, machine);
+        if (this.catalogMachine() !== machine) return;
+        this.catalog = cached;
+        if (this.agnostic && !this.stagedSelection && !this._selectionTouched) {
+          const initial = await resolveInitialSelection({
+            storage,
+            machineKey: machine,
+            catalog: cached,
+          });
+          const chosen = initial || (await readLastSelection(storage, machine));
+          if (this.catalogMachine() === machine && !this._selectionTouched) {
+            this.stagedSelection = chosen ? this.selectionWithLabels(chosen) : null;
+          }
+        }
+      } catch (_e) {}
+      cx.notify();
+      this.refreshUnifiedCatalog(cx, true);
+    });
+  }
+
+  /** Refreshes the unified catalog in the background (cache-first UI stays up). */
+  refreshUnifiedCatalog(cx, force = false) {
+    if (this.demo || checking()) return;
+    const machine = this.catalogMachine();
+    if (this.catalogLoadedFor !== machine && this.catalogLoadedFor !== undefined && !this.catalogLoading) {
+      this.initUnifiedCatalog(cx);
+      return;
+    }
+    if (this.catalogLoading) return;
+    const age = Date.now() - (this.catalogAt || 0);
+    if (!force && this.catalogAt && age < 15_000) return;
+    const storage = this.catalogStorage();
+    this.catalogLoading = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const fresh = await refreshCatalog({ storage, exec, on: machine });
+        if (this.catalogMachine() !== machine) return;
+        this.catalog = fresh;
+        this.catalogAt = Date.now();
+        this.catalogLoadedFor = machine;
+        if (this.agnostic) {
+          const current = this.stagedSelection ? this.findCatalogEntry(this.stagedSelection) : null;
+          if (!this._selectionTouched && (!this.stagedSelection || !current)) {
+            const initial = await resolveInitialSelection({
+              storage,
+              machineKey: machine,
+              catalog: fresh,
+            });
+            const chosen = initial || (await readLastSelection(storage, machine));
+            if (this.catalogMachine() === machine && !this._selectionTouched) {
+              this.stagedSelection = chosen ? this.selectionWithLabels(chosen) : null;
+            }
+          } else if (current && this.stagedSelection) {
+            const base = selectionFromEntry(current);
+            const efforts = Array.isArray(current.efforts) ? current.efforts : [];
+            this.stagedSelection = {
+              ...base,
+              effort:
+                this.stagedSelection.effort && efforts.includes(this.stagedSelection.effort)
+                  ? this.stagedSelection.effort
+                  : base.effort,
+            };
+          }
+        }
+      } catch (_e) {}
+      finally {
+        if (this.catalogMachine() === machine) this.catalogLoading = false;
+        cx.notify();
+      }
+    });
+  }
+
+  /** Restores the conversation stored for the connected terminal, if any. */
+  restoreConversation(cx) {
+    if (this.demo || checking() || !this.terminal) return;
+    const terminal = this.terminal;
+    const storage = this.catalogStorage();
+    cx.spawn(async (cx) => {
+      try {
+        const conv = await findConversationByTerminal(storage, terminal);
+        if (!conv || this.terminal !== terminal) return;
+        this.conversation = conv;
+        if (conv.machine !== undefined && conv.machine !== null) this.machine = conv.machine;
+        if (conv.cwd) this.cwd = conv.cwd;
+        this.rebuildDisplayBlocks();
+        cx.notify();
+      } catch (_e) {}
+    });
+  }
+
+  /** Reloads the current conversation from storage (used by Reload). */
+  reloadConversation(cx) {
+    if (this.demo || checking()) return;
+    const storage = this.catalogStorage();
+    const id = this.conversation?.id || null;
+    const terminal = this.terminal;
+    cx.spawn(async (cx) => {
+      try {
+        const saved = id
+          ? await loadConversation(storage, id)
+          : terminal
+            ? await findConversationByTerminal(storage, terminal)
+            : null;
+        if (!saved || (terminal && this.terminal !== terminal)) return;
+        this.conversation = saved;
+        if (saved.machine !== undefined && saved.machine !== null) this.machine = saved.machine;
+        if (saved.cwd) this.cwd = saved.cwd;
+        this.rebuildDisplayBlocks();
+        cx.notify();
+        if (this.terminal && !this.agnostic) this.refreshLater(cx);
+      } catch (_e) {}
+    });
+  }
+
+  /** Whether older generations are frozen into the feed (composed view). */
+  hasFrozenGenerations() {
+    return Boolean(this.conversation && (this.conversation.generations?.length || 0) > 1);
+  }
+
+  /**
+   * Maps active-generation blocks to the displayed feed: a single generation
+   * renders directly as before; multi-generation conversations stitch frozen
+   * generations, seams and the active live blocks with unique row keys.
+   */
+  displayBlocksFrom(activeBlocks) {
+    const live = Array.isArray(activeBlocks) ? activeBlocks : [];
+    if (!this.conversation || (this.conversation.generations?.length || 0) <= 1) return live;
+    const composed = composeConversationBlocks(this.conversation, live);
+    return assignKeys(composed, this.blocks);
+  }
+
+  /** Composed blocks for handoff digest building (includes prior generations). */
+  composedBlocksForDigest() {
+    if (this.conversation && this.conversation.generations?.length) {
+      return composeConversationBlocks(this.conversation, this.activeBlocks || []);
+    }
+    return this.blocks || [];
+  }
+
+  /** Re-composes the feed after a conversation or generation change. */
+  rebuildDisplayBlocks() {
+    if (!this.hasFrozenGenerations()) return;
+    const active = this.activeBlocks || [];
+    const display = this.displayBlocksFrom(active);
+    this.setBlocks(display);
+    this.windowStart = Math.max(0, this.blocks.length - FEED_WINDOW);
+    this._signature = "";
+    this._blockKeys = "";
   }
 
   /** Probes whether the optional `file-editor` mod is installed before wiring file links to it. */
@@ -895,6 +1241,15 @@ export default class AgentChat extends View {
   /** Switches the chat view to a different agent terminal. */
   switchTo(address, cx) {
     if (!address) return;
+    const conversationMatches =
+      address === "demo" ||
+      Boolean(this.conversation?.generations?.some((generation) => generation.terminal === address));
+    if (!conversationMatches) {
+      this.conversation = null;
+      this.stagedSelection = null;
+      this._selectionTouched = false;
+      if (address !== "demo") this.agnostic = false;
+    }
     this.terminal = address;
     this._feedSource = null;
     this.status = "idle";
@@ -914,6 +1269,7 @@ export default class AgentChat extends View {
     this._generation++;
     this._switchGen++;
     this.diffView = null;
+    this.handoffView = null;
     this.contextMenu = null;
     this.feedSelection = null;
     this._feedRowHeights.clear();
@@ -932,7 +1288,8 @@ export default class AgentChat extends View {
       this.historyCache.delete(address);
       this.historyCache.set(address, cachedBlocks);
     }
-    this.setBlocks(cachedBlocks);
+    this.activeBlocks = cachedBlocks;
+    this.setBlocks(this.displayBlocksFrom(cachedBlocks));
     this.rawText = this.rawHistoryCache.get(address) || "";
     this._liveScreen = null;
     this._transcriptQuota = null;
@@ -1074,11 +1431,15 @@ export default class AgentChat extends View {
       }
     }
     await this.update(cx);
+    if (this.pendingSwitch && !this._routingPrompt && pendingSwitchReady(this.status)) {
+      this.flushPendingSwitch(cx);
+    }
   }
 
   /** Refreshes the conversation and the connected terminal's interactive state. */
   async update(cx) {
     if (this.demo) return;
+    if (this.agnostic && !this.terminal) return;
     const now = Date.now();
     if (this._updating && now - (this._updatingSince || 0) < 30_000) return;
     this._updating = true;
@@ -1407,9 +1768,11 @@ export default class AgentChat extends View {
       this._readFor = this.terminal;
       cx.notify();
     }
-    const blockKeys = blocks.map((b) => b.key).join(",");
+    const display = this.displayBlocksFrom(blocks);
+    const blockKeys = display.map((b) => b.key).join(",");
     const signature = `${this.status}|${blockKeys}`;
     if (signature === this._signature) {
+      this.activeBlocks = blocks;
       if (messagesConfirmed) cx.notify();
       return;
     }
@@ -1420,7 +1783,8 @@ export default class AgentChat extends View {
     // a switch back draws history at once.
     const paceable = this._pacedGen === this._switchGen;
     this._pacedGen = this._switchGen;
-    this.setBlocks(paceable ? this.paceTail(blocks, cx) : this.endReveal(blocks));
+    this.activeBlocks = blocks;
+    this.setBlocks(paceable ? this.paceTail(display, cx) : this.endReveal(display));
 
     if (this.restoreScrollState()) {
       cx.notify();
@@ -1870,7 +2234,7 @@ export default class AgentChat extends View {
    * @param {any} cx
    */
   fetchEarlierFromCli(cx) {
-    if (this._cliFetching || this._cliExhausted || this.demo || !this.terminal) return;
+    if (this._cliFetching || this._cliExhausted || this.demo || !this.terminal || this.hasFrozenGenerations()) return;
     // OpenCode is full screen: it has no scrollback, and paging keys would act
     // on whatever it shows (a picker moves its selection).
     if (agentApp(findAgent(this.terminal)) === "opencode") {
@@ -1946,7 +2310,8 @@ export default class AgentChat extends View {
       this._transcriptFetching ||
       !this.transcript?.hasEarlier ||
       typeof this.transcript.loadEarlier !== "function" ||
-      this.demo
+      this.demo ||
+      this.hasFrozenGenerations()
     ) {
       return;
     }
@@ -2014,11 +2379,17 @@ export default class AgentChat extends View {
     ];
     const vh = this._feedHeight > 0 ? this._feedHeight : 600;
     const colW = Math.min(COLUMN, this._feedWidth > 0 ? this._feedWidth : COLUMN);
-    const canFetchTranscript = Boolean(this.transcript?.hasEarlier) && !this.demo;
+    const canFetchTranscript =
+      Boolean(this.transcript?.hasEarlier) && !this.demo && !this.hasFrozenGenerations();
     // Live switch notices before a session exists are not screen history.
     const onlyNotices = this.blocks.every((block) => block.type === "notice");
     const canFetchCli =
-      !this.transcript?.path && !this.transcript?.sessionId && !this._cliExhausted && !this.demo && !onlyNotices;
+      !this.transcript?.path &&
+      !this.transcript?.sessionId &&
+      !this._cliExhausted &&
+      !this.demo &&
+      !onlyNotices &&
+      !this.hasFrozenGenerations();
     const hasLoadEarlier = start > 0 || canFetchTranscript || canFetchCli;
     const est = computeFeedLayout(visible, this.expanded, vh, hasLoadEarlier, colW);
     const totalHeight = this._contentHeight > 0 ? this._contentHeight : est.totalHeight;
@@ -2105,6 +2476,10 @@ export default class AgentChat extends View {
       cx.stop_propagation?.();
     } else if (key === "escape" && this.diffView) {
       this.diffView = null;
+      cx.notify();
+      cx.stop_propagation?.();
+    } else if (key === "escape" && this.handoffView) {
+      this.handoffView = null;
       cx.notify();
       cx.stop_propagation?.();
     } else if (key === "pageup") {
@@ -2240,7 +2615,7 @@ export default class AgentChat extends View {
 
   /** Opens the system picker and adds the selection to this agent's draft. */
   chooseAttachments(cx) {
-    if (this.demo || !this.terminal || this.screenChoice() || this.pickingAttachments) return;
+    if (this.demo || (!this.terminal && !this.agnostic) || this.screenChoice() || this.pickingAttachments) return;
     const switchGen = this._switchGen;
     this.pickingAttachments = true;
     cx.spawn(async (cx) => {
@@ -2543,7 +2918,11 @@ export default class AgentChat extends View {
     // target, or the host it was split from) instead of a local ppid tag, so
     // those identities confirm a pending send; other terminals do not.
     const ownSenders = [this.terminal, this.hostTerminal];
-    const remaining = acknowledgePendingMessages(entries, newUserTurns(this.blocks, blocks), ownSenders);
+    const remaining = acknowledgePendingMessages(
+      entries,
+      newUserTurns(this.activeBlocks || this.blocks, blocks),
+      ownSenders
+    );
     if (remaining.length === entries.length) return false;
     for (const entry of entries) {
       if (!remaining.includes(entry)) this.expanded.delete(entry.row.ekey);
@@ -2638,10 +3017,44 @@ export default class AgentChat extends View {
   send(cx) {
     const draft = this.input.value() || "";
     const val = draft.trim();
-    if (this.demo || !this.terminal || this.screenChoice() || !val) return;
-    if (this.draftContext.some((entry) => typeof entry !== "string" && entry.on !== terminalMachine(this.terminal))) {
+    if (this.demo || (!this.terminal && !this.agnostic) || this.screenChoice() || !val) return;
+    if (this.pendingSwitch) {
+      this.flashNotice("A harness switch is waiting. Cancel it or choose Stop & switch.", cx);
+      cx.notify();
+      return;
+    }
+    const targetMachine = this.conversation?.machine ?? terminalMachine(this.terminal) ?? this.machine ?? null;
+    if (this.draftContext.some((entry) => typeof entry !== "string" && entry.on !== targetMachine)) {
       this.flashNotice("Remove file references from another machine before sending", cx);
       cx.notify();
+      return;
+    }
+    if (this.agnostic && !this.stagedSelection) {
+      this.flashNotice("Choose a model before sending", cx);
+      cx.notify();
+      return;
+    }
+    if (this.shouldRoutePrompt()) {
+      const selection = this.stagedSelection;
+      const context = [...this.draftContext];
+      const contextSuffix = this.formatContext(context);
+      const attachmentSend = attachmentsIn(val, this.attachments).length ? { text: val } : null;
+      if (attachmentSend) this._sendingTexts.add(attachmentSend);
+      this.draftContext = [];
+      this.input.set_value("");
+      cx.notify();
+      this.runRoutedPrompt(
+        {
+          selection,
+          prompt: val,
+          context,
+          contextSuffix,
+          draft,
+          attachmentSend,
+          skipBusyWait: false,
+        },
+        cx
+      );
       return;
     }
     if (this.status === "working" && this.sendMode === "queue") {
@@ -2684,6 +3097,480 @@ export default class AgentChat extends View {
         if (delivered) this.pruneAttachments();
         cx.notify();
       }
+    });
+  }
+
+  /** Routes prompts through the unified picker/router when a staged selection applies. */
+  shouldRoutePrompt() {
+    return this.unifiedPickerEnabled() && (this.agnostic || Boolean(this.stagedSelection));
+  }
+
+  /** Human label for a selection's harness. */
+  selectionHarnessLabel(selection) {
+    const harness = normalizeHarnessId(selection?.harness);
+    return (
+      getHarness(harness)?.label ||
+      selection?.harnessLabel ||
+      harness ||
+      "Harness"
+    );
+  }
+
+  /** The live harness/model selection derived from the active generation or terminal. */
+  liveUnifiedSelection() {
+    if (this.demo) {
+      return {
+        harness: "claude-code",
+        modelId: "claude-opus-5-5",
+        modelLabel: "Claude Opus 5.5",
+        providerID: null,
+        providerName: "Claude Code",
+        harnessLabel: "Claude Code",
+        effort: "high",
+      };
+    }
+    if (!this.terminal) return null;
+    const info = this.currentModelInfo();
+    const harness = this.activeHarness() || normalizeHarnessId(agentApp(findAgent(this.terminal)) || "");
+    const gen = activeGenerationOf(this.conversation);
+    let entry = null;
+    if (info.model) {
+      const want = String(info.model).toLowerCase();
+      entry =
+        (this.catalog?.entries || []).find((candidate) => {
+          if (normalizeHarnessId(candidate.harness) !== normalizeHarnessId(harness)) return false;
+          const label = String(candidate.label || "").toLowerCase();
+          const id = String(candidate.id || "").toLowerCase();
+          return label === want || id === want || label.includes(want) || want.includes(label);
+        }) || null;
+    }
+    if (!entry && gen) {
+      entry = this.findCatalogEntry({
+        harness,
+        modelId: gen.modelId,
+        providerID: gen.providerID,
+      });
+    }
+    const base = entry
+      ? selectionFromEntry(entry)
+      : gen
+        ? {
+            harness: normalizeHarnessId(gen.harness),
+            modelId: gen.modelId ?? null,
+            modelLabel: gen.modelLabel || gen.modelId || "",
+            providerID: gen.providerID ?? null,
+            providerName: gen.providerID || null,
+            harnessLabel: getHarness(gen.harness)?.label || gen.harness || harness,
+            effort: gen.effort ?? null,
+          }
+        : null;
+    const effort = info.effort ? String(info.effort).toLowerCase() : base?.effort ?? null;
+    return {
+      harness: base?.harness || normalizeHarnessId(harness),
+      modelId: base?.modelId ?? null,
+      modelLabel: base?.modelLabel || info.model || "",
+      providerID: base?.providerID ?? null,
+      providerName: base?.providerName || base?.providerID || null,
+      harnessLabel: base?.harnessLabel || getHarness(harness)?.label || harness,
+      effort: effort || null,
+    };
+  }
+
+  /** The unified picker's selection: staged choice first, then the live harness. */
+  currentUnifiedSelection() {
+    if (this.stagedSelection) return this.stagedSelection;
+    if (this.agnostic) return null;
+    return this.liveUnifiedSelection();
+  }
+
+  /** Trigger label info: staged unified selection or the legacy live model info. */
+  pickerTriggerInfo() {
+    if (!this.unifiedPickerEnabled()) return this.currentModelInfo();
+    const selection = this.currentUnifiedSelection();
+    if (selection) {
+      return {
+        model: selection.modelLabel || selection.modelId || "Model",
+        effort: selection.effort ? effortLabel(selection.effort) : null,
+        harness: selection.harness,
+        harnessLabel: selection.harnessLabel || this.selectionHarnessLabel(selection),
+      };
+    }
+    return this.currentModelInfo();
+  }
+
+  /** Routing baseline for the active terminal (never the staged selection). */
+  routingCurrentInfo() {
+    const generation = activeGenerationOf(this.conversation);
+    if (generation) {
+      return {
+        harness: normalizeHarnessId(generation.harness),
+        modelId: generation.modelId ?? null,
+        modelLabel: generation.modelLabel || "",
+        providerID: generation.providerID ?? null,
+        effort: generation.effort ?? null,
+      };
+    }
+    if (!this.terminal) return null;
+    const live = this.liveUnifiedSelection();
+    if (live) {
+      return {
+        harness: live.harness,
+        modelId: live.modelId ?? null,
+        modelLabel: live.modelLabel || "",
+        providerID: live.providerID ?? null,
+        effort: live.effort ?? null,
+      };
+    }
+    const info = this.currentModelInfo();
+    return {
+      harness: this.activeHarness(),
+      modelId: null,
+      modelLabel: info.model || "",
+      providerID: null,
+      effort: info.effort ? String(info.effort).toLowerCase() : null,
+    };
+  }
+
+  /** Puts a failed prompt's text and context chips back in the composer. */
+  restoreDraftAndContext(draft, context = []) {
+    this.draftContext = [...(context || []), ...(this.draftContext || [])];
+    const current = this.input.value() || "";
+    this.input.set_value(current ? `${draft}\n${current}` : draft);
+  }
+
+  /** Applies the staged native model/effort switch through the harness's existing control. */
+  async applyNativeSelection(selection, cx) {
+    const harness = normalizeHarnessId(selection?.harness);
+    const modelId = selection?.modelId ?? null;
+    const effort = selection?.effort ?? null;
+    const entry = this.findCatalogEntry(selection);
+    this.closeModelMenu();
+    cx.notify();
+    if (harness === "claude-code") {
+      if (!modelId) {
+        if (effort) await this.chooseModel(`/effort ${effort}`, cx);
+        return;
+      }
+      await this.switchClaudeModel(modelId, effort, cx);
+      return;
+    }
+    if (harness === "opencode") {
+      const effortVariant = effort && effort !== "default" ? effort : null;
+      let model = null;
+      if (entry || modelId) {
+        const raw = entry?.raw && typeof entry.raw === "object" ? entry.raw : {};
+        const rawVariants = Array.isArray(raw.variants)
+          ? raw.variants.map((v) => (typeof v === "string" ? v : v?.id)).filter(Boolean)
+          : [];
+        const effortIds = Array.isArray(entry?.efforts) ? entry.efforts.filter((id) => id !== "default") : [];
+        const variants = [...new Set([...rawVariants, ...effortIds])].map((id) => ({ id }));
+        model = {
+          ...raw,
+          id: modelId || entry?.id,
+          modelID: modelId || entry?.id,
+          providerID: selection?.providerID ?? entry?.providerID ?? raw.providerID ?? null,
+          name: selection?.modelLabel || entry?.label || modelId || entry?.id,
+          variants,
+        };
+      }
+      if (model) await this.switchOpenCodeModel(model, cx, effortVariant);
+      else {
+        const current = this.currentOpenCodeModel();
+        if (current) await this.switchOpenCodeModel(current, cx, effortVariant);
+      }
+      return;
+    }
+    if (harness === "codex") {
+      if (!modelId) {
+        const currentModel = this.codexModels.find((m) => m.slug === this.currentCodexModelInfo()?.model);
+        if (currentModel) await this.switchCodexModel(currentModel, effort, cx, true);
+        else if (effort) await this.chooseModel(`/model --reasoning=${effort}`, cx);
+        return;
+      }
+      const model =
+        this.codexModels.find((m) => m.slug === modelId) ||
+        (entry?.raw && typeof entry.raw === "object" ? entry.raw : null) || {
+          slug: modelId,
+          display_name: selection?.modelLabel || modelId,
+          default_reasoning_level: effort || null,
+          supported_reasoning_levels: [],
+        };
+      await this.switchCodexModel({ ...model, slug: model.slug || modelId }, effort, cx);
+      return;
+    }
+    if (harness === "copilot") {
+      const id = modelId || selection?.modelLabel || "";
+      const model =
+        this.copilotModels.find((m) => m.id === id) ||
+        (entry?.raw && typeof entry.raw === "object" ? entry.raw : null) || {
+          id,
+          label: selection?.modelLabel || id,
+          efforts: Array.isArray(entry?.efforts) ? entry.efforts : [],
+          defaultEffort: entry?.defaultEffort || null,
+        };
+      await this.switchCopilotModel({ ...model, id: model.id || id }, effort, cx);
+      return;
+    }
+    if (harness === "antigravity") {
+      const family =
+        (entry?.raw && typeof entry.raw === "object" ? entry.raw : null) ||
+        groupAntigravityModels(this.agyModels).find((f) => f.id === modelId) ||
+        null;
+      const target =
+        (effort && family?.variants?.[effort]) ||
+        family?.variants?.default ||
+        family?.variants?.medium ||
+        Object.values(family?.variants || {})[0] ||
+        modelId ||
+        null;
+      if (target) await this.switchAntigravityModel(target, cx);
+      else if (effort) await this.chooseModel(`/effort ${effort}`, cx);
+    }
+  }
+
+  /** Sends a routed prompt to the (possibly newly spawned) harness terminal. */
+  async deliverRoutedPrompt(payload, options, cx) {
+    const terminal = payload.terminal;
+    const isNewTarget = terminal && terminal !== this.terminal;
+    if (payload.conversation) this.conversation = payload.conversation;
+    if (isNewTarget) {
+      this.pendingSwitch = null;
+      this.switchTo(terminal, cx);
+    }
+    const cleanPrompt = payload.cleanPrompt ?? options.prompt;
+    const pendingText = cleanPrompt + (options.contextSuffix || "");
+    const pending = this.addPendingMessage(terminal, pendingText, cx, {
+      withAttachments: Boolean(options.attachmentSend),
+      follow: true,
+    });
+    try {
+      await this.sendTextToTerminal(payload.prompt, {
+        terminal,
+        cx,
+        attachments: this.attachments,
+        pending,
+        contextSuffix: options.contextSuffix || "",
+        reply: true,
+      });
+      if (pending) pending.row.provisional = "Awaiting terminal…";
+      if (this.terminal === terminal) {
+        if (this.pinned && this._cliPageUps > 0) this.returnToLive(cx);
+        await this.update(cx);
+      }
+      cx.notify();
+    } catch (err) {
+      this.removePendingMessage(terminal, pending);
+      throw err;
+    }
+  }
+
+  /** Runs the injectable router transition for a submitted prompt. */
+  runRoutedPrompt(
+    { selection, prompt, contextSuffix, draft, context, attachmentSend, skipBusyWait = false },
+    cx
+  ) {
+    if (this._routingPrompt) {
+      this.restoreDraftAndContext(draft, context);
+      if (attachmentSend) this._sendingTexts.delete(attachmentSend);
+      this.flashNotice("A harness operation is already in progress", cx);
+      cx.notify();
+      return;
+    }
+    const before = {
+      terminal: this.terminal,
+      conversation: this.conversation,
+      agnostic: this.agnostic,
+      blocks: this.blocks,
+      activeBlocks: this.activeBlocks,
+    };
+    const machine = this.conversation?.machine ?? terminalMachine(this.terminal) ?? this.machine ?? this.catalogMachine();
+    const cwd = this.conversation?.cwd || this.cwd || spaces().find((s) => s.active)?.folder || "";
+    const digestBlocks = this.composedBlocksForDigest();
+    const frozenBlocks = this.activeBlocks || [];
+    const previousRef = this.agentReferenceLine();
+    const fromLabel = this.selectionHarnessLabel({ harness: this.activeHarness() });
+    const toLabel = this.selectionHarnessLabel(selection);
+    this._routingPrompt = true;
+    cx.spawn(async (cx) => {
+      let delivered = false;
+      const rollback = () => {
+        if (before.terminal === this.terminal && before.conversation === this.conversation) return;
+        this.terminal = before.terminal;
+        this.conversation = before.conversation;
+        this.agnostic = before.agnostic;
+        this.activeBlocks = before.activeBlocks;
+        this._switchGen++;
+        this._generation++;
+        this._signature = "";
+        this._blockKeys = "";
+        this.setBlocks(before.blocks);
+        this.returnToLive(cx);
+      };
+      try {
+        const result = await routePrompt({
+          conversation: this.conversation,
+          terminal: this.terminal,
+          selection,
+          prompt,
+          currentHarness: this.activeHarness(),
+          currentStatus: this.status,
+          current: this.routingCurrentInfo(),
+          blocks: digestBlocks,
+          frozenBlocks,
+          previousRef,
+          fromLabel,
+          toLabel,
+          cwd,
+          machine,
+          attachments: null,
+          contextSuffix,
+          exec,
+          run,
+          storage: this.catalogStorage(),
+          wait: (ms) => new Promise((resolve) => cx.timer.after(ms, resolve)),
+          timeoutMs: 30_000,
+          pollMs: 400,
+          skipBusyWait,
+          applyNativeSwitch: async ({ selection: target }) => {
+            await this.applyNativeSelection(target, cx);
+          },
+          deliver: async (payload) => {
+            await this.deliverRoutedPrompt(payload, { prompt, contextSuffix, attachmentSend }, cx);
+          },
+          onStatus: (status) => {
+            this.bootStatus = {
+              phase: status.phase || "starting",
+              message: status.message || `Starting ${toLabel}…`,
+              address: status.address || null,
+              label: status.label || toLabel,
+              blocked: false,
+            };
+            cx.notify();
+          },
+          onBlocked: ({ address }) => {
+            this.bootStatus = {
+              ...(this.bootStatus || {}),
+              phase: "blocked",
+              blocked: true,
+              address: address || this.bootStatus?.address || null,
+              message: `Waiting for ${toLabel}…`,
+              label: toLabel,
+            };
+            cx.notify();
+          },
+        });
+        if (result.action === "queued") {
+          this.pendingSwitch = {
+            ...(result.pendingSwitch || {}),
+            target: result.pendingSwitch?.target || selection,
+            prompt: result.pendingSwitch?.prompt ?? prompt,
+            contextSuffix: result.pendingSwitch?.contextSuffix ?? contextSuffix,
+            attachments: result.pendingSwitch?.attachments ?? null,
+            draft,
+            context,
+            fromLabel,
+            toLabel,
+            message: result.message || `Waiting for ${fromLabel} to finish before switching to ${toLabel}…`,
+          };
+          cx.notify();
+          return;
+        }
+        if (result.action === "failed") {
+          rollback();
+          this.restoreDraftAndContext(draft, context);
+          this.flashNotice(result.error, cx);
+          try {
+            notify({
+              title: "Harness switch failed",
+              body: result.error instanceof Error ? result.error.message : String(result.error),
+              level: "warning",
+            });
+          } catch (_e) {}
+          cx.notify();
+          return;
+        }
+        if (result.conversation) this.conversation = result.conversation;
+        if (result.selection) {
+          this.stagedSelection = this.selectionWithLabels(result.selection) || result.selection;
+          this._selectionTouched = false;
+        }
+        if (result.terminal && result.terminal !== this.terminal) {
+          this.switchTo(result.terminal, cx);
+        }
+        delivered = true;
+        cx.notify();
+      } catch (err) {
+        rollback();
+        this.restoreDraftAndContext(draft, context);
+        this.flashNotice(err, cx);
+        cx.notify();
+      } finally {
+        this._routingPrompt = false;
+        this.bootStatus = null;
+        if (attachmentSend) this._sendingTexts.delete(attachmentSend);
+        if (delivered) this.pruneAttachments();
+        cx.notify();
+      }
+    });
+  }
+
+  /** Runs a queued cross-harness switch now (after settling or Stop & switch). */
+  executePendingSwitch(pending, cx) {
+    if (!pending) return;
+    const prompt = pending.prompt || "";
+    const attachmentSend = attachmentsIn(prompt, this.attachments).length ? { text: prompt } : null;
+    if (attachmentSend) this._sendingTexts.add(attachmentSend);
+    this.runRoutedPrompt(
+      {
+        selection: pending.target,
+        prompt,
+        draft: pending.draft ?? prompt,
+        context: pending.context || [],
+        contextSuffix: pending.contextSuffix || "",
+        attachmentSend,
+        skipBusyWait: true,
+      },
+      cx
+    );
+  }
+
+  /** Executes a busy-queued switch once the current harness settles. */
+  flushPendingSwitch(cx) {
+    if (!this.pendingSwitch || this._routingPrompt) return;
+    const pending = this.pendingSwitch;
+    this.pendingSwitch = null;
+    this.executePendingSwitch(pending, cx);
+  }
+
+  /** Cancels a queued cross-harness switch and returns its draft to the composer. */
+  cancelPendingSwitch(cx) {
+    const pending = this.pendingSwitch;
+    if (!pending) return;
+    this.pendingSwitch = cancelPendingSwitch();
+    this.restoreDraftAndContext(pending.draft ?? pending.prompt ?? "", pending.context || []);
+    cx.notify();
+  }
+
+  /** Interrupts a busy harness and immediately executes the queued switch. */
+  stopAndSwitchPending(cx) {
+    const pending = this.pendingSwitch;
+    if (!pending || this._routingPrompt) return;
+    this.pendingSwitch = cancelPendingSwitch();
+    const execute = () => {
+      this.status = "idle";
+      this.executePendingSwitch(pending, cx);
+    };
+    if (!this.terminal) {
+      execute();
+      return;
+    }
+    cx.spawn(async (cx) => {
+      try {
+        await hcOrThrow(["interrupt", this.terminal]);
+      } catch (_e) {}
+      if (this.terminal) this.status = "idle";
+      execute();
+      cx.notify();
     });
   }
 
@@ -2821,6 +3708,7 @@ export default class AgentChat extends View {
     this._generation++;
     this._switchGen++;
     this.diffView = null;
+    this.handoffView = null;
     this.contextMenu = null;
     this.feedSelection = null;
     this._updating = false;
@@ -2850,7 +3738,9 @@ export default class AgentChat extends View {
     this._pendingPrepend = null;
     this._feedRowHeights.clear();
     this.expanded.clear();
-    this.setBlocks([]);
+    this.activeBlocks = [];
+    this.setBlocks(this.displayBlocksFrom([]));
+    this.reloadConversation(cx);
     this.returnToLive(cx);
     this.updateGitBranch();
     this.primeScreenModel(cx);
@@ -2889,6 +3779,7 @@ export default class AgentChat extends View {
     this._cliExhausted = false;
     this._cliPageUps = 0;
     this.expanded.clear();
+    this.activeBlocks = [];
     this.setBlocks([]);
     this.returnToLive(cx);
   }
@@ -2972,7 +3863,7 @@ export default class AgentChat extends View {
    */
   onFeedItemClick(key, cx) {
     const block = this.findFeedBlock(key);
-    if (!block) return;
+    if (!block || block.type === "seam") return;
     if (block.type === "user") {
       const lines = (block.text || "").split("\n");
       if (lines.length > 10 || (block.text || "").length > 600) {
@@ -2996,6 +3887,7 @@ export default class AgentChat extends View {
   /** Secondary click on a feed row: open its actions menu. */
   onRowMenu(block, event, cx) {
     cx.stop_propagation();
+    if (!block || block.type === "seam" || block.type === "spacer") return;
     this.openContextMenu(
       {
         // The ekey is the row's stable identity: a reveal renames `key` as it
@@ -3805,6 +4697,95 @@ export default class AgentChat extends View {
         );
 
     if (block.type === "spacer") return div().w_full().h(block.size);
+    if (block.type === "seam") {
+      const fromLabel =
+        block.fromModel || getHarness(block.fromHarness)?.label || block.fromHarness || "Previous harness";
+      const toLabel = block.toModel || getHarness(block.toHarness)?.label || block.toHarness || "Next harness";
+      const actionButton = (id, label, tooltip, onClick) =>
+        h_flex()
+          .id(id)
+          .items_center()
+          .gap(4)
+          .px(8)
+          .py(3)
+          .rounded(6)
+          .bg(t.raised)
+          .border_1()
+          .border_color(t.border)
+          .cursor_pointer()
+          .hover((s) => s.bg(t.hover))
+          .tooltip(tooltip)
+          .on_click((event, cx) => {
+            cx.stop_propagation?.();
+            onClick(event, cx);
+          })
+          .child(div().text_size(10.5).text_color(t.dim).child(label));
+      return column(
+        v_flex()
+          .w_full()
+          .py(10)
+          .gap(6)
+          .items_center()
+          .child(
+            h_flex()
+              .w_full()
+              .items_center()
+              .gap(10)
+              .child(div().flex_1().h(1).bg(withAlpha(t.border, "80")))
+              .child(
+                h_flex()
+                  .id(`seam-label-${block.id || block.fromTerminal || "handoff"}`)
+                  .items_center()
+                  .gap(6)
+                  .px(10)
+                  .py(2)
+                  .rounded_full()
+                  .bg(t.raised)
+                  .border_1()
+                  .border_color(t.border)
+                  .child(svg("mods/agent-chat/icons/corner-up-right.svg").size(11).text_color(t.dim))
+                  .child(
+                    div()
+                      .font_family(monoFont)
+                      .text_size(11)
+                      .text_color(t.dim)
+                      .child(`${fromLabel} → ${toLabel}`)
+                  )
+              )
+              .child(div().flex_1().h(1).bg(withAlpha(t.border, "80")))
+          )
+          .child(
+            h_flex()
+              .items_center()
+              .gap(6)
+              .when(Boolean(block.fromTerminal), (el) =>
+                el.child(
+                  actionButton(
+                    `seam-peek-${block.id || block.fromTerminal}`,
+                    `Peek ${block.fromTerminal}`,
+                    `View ${block.fromTerminal} in Herdr`,
+                    () => {
+                      if (block.fromTerminal && block.fromTerminal !== "demo") {
+                        run("terminal.peek", { terminal: block.fromTerminal });
+                      }
+                    }
+                  )
+                )
+              )
+              .child(
+                actionButton(
+                  `seam-handoff-${block.id || block.fromTerminal || "handoff"}`,
+                  "Handoff",
+                  block.handoffPath || "View handoff digest",
+                  (_event, cx) => {
+                    this.handoffView = block;
+                    cx.notify();
+                  }
+                )
+              )
+          )
+      );
+    }
     const copied = this.copiedKey === block.ekey;
     const copiedNote = () =>
       h_flex()
@@ -3819,6 +4800,8 @@ export default class AgentChat extends View {
       const isExpanded = this.expanded.has(block.ekey);
       const provisional = block.provisional;
       let displayText = block.text || "";
+      const handoff = unwrapHandoffPrompt(displayText);
+      if (handoff.hasHandoff) displayText = handoff.prompt;
       if (isLong && !isExpanded) {
         displayText = block.preview;
       }
@@ -5088,6 +6071,121 @@ export default class AgentChat extends View {
       );
   }
 
+  /** The lightweight handoff digest/path overlay opened from a seam row. */
+  renderHandoffView(t, cx) {
+    const seam = this.handoffView;
+    if (!seam) return null;
+    const monoFont = settings().font_family ?? "JetBrains Mono";
+    const fromLabel =
+      seam.fromModel || getHarness(seam.fromHarness)?.label || seam.fromHarness || "Previous harness";
+    const toLabel = seam.toModel || getHarness(seam.toHarness)?.label || seam.toHarness || "Next harness";
+    const preview = seam.digestPreview || "No digest preview recorded.";
+    return div()
+      .id("chat-handoff-view")
+      .absolute()
+      .top(8)
+      .left(12)
+      .right(12)
+      .rounded(12)
+      .bg(t.raised || t.surface)
+      .border_1()
+      .border_color(t.border)
+      .overflow_hidden()
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .child(
+        v_flex()
+          .w_full()
+          .child(
+            h_flex()
+              .w_full()
+              .items_center()
+              .gap(8)
+              .px(12)
+              .py(8)
+              .border_b_1()
+              .border_color(t.border)
+              .child(svg("mods/agent-chat/icons/corner-up-right.svg").size(12).text_color(t.dim))
+              .child(
+                div()
+                  .flex_1()
+                  .min_w(0)
+                  .truncate()
+                  .text_size(12)
+                  .font_medium()
+                  .text_color(t.foreground)
+                  .child(`Handoff · ${fromLabel} → ${toLabel}`)
+              )
+              .child(
+                div()
+                  .id("chat-handoff-close")
+                  .size(24)
+                  .flex_none()
+                  .flex()
+                  .items_center()
+                  .justify_center()
+                  .rounded(6)
+                  .cursor_pointer()
+                  .hover((s) => s.bg(t.hover))
+                  .tooltip("Close (Esc)")
+                  .on_click((_e, cx) => {
+                    cx.stop_propagation();
+                    this.handoffView = null;
+                    cx.notify();
+                  })
+                  .child(svg("mods/agent-chat/icons/x.svg").size(13).text_color(t.dim))
+              )
+          )
+          .child(
+            v_flex()
+              .w_full()
+              .p(12)
+              .gap(8)
+              .max_h(Math.max(120, (this._feedHeight > 0 ? this._feedHeight : 420) - 70))
+              .overflow_y_scrollbar()
+              .when(Boolean(seam.handoffPath), (el) =>
+                el.child(
+                  h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(8)
+                    .child(
+                      div()
+                        .flex_1()
+                        .min_w(0)
+                        .truncate()
+                        .font_family(monoFont)
+                        .text_size(11.5)
+                        .text_color(t.foreground)
+                        .tooltip(seam.handoffPath)
+                        .child(seam.handoffPath)
+                    )
+                    .child(
+                      div()
+                        .id("chat-handoff-copy-path")
+                        .text_size(11)
+                        .text_color(t.accent)
+                        .cursor_pointer()
+                        .hover((s) => s.text_color(t.foreground))
+                        .on_click((_e, cx) => {
+                          cx.stop_propagation();
+                          this.copy(seam.handoffPath, "handoff-path", cx);
+                        })
+                        .child("Copy path")
+                    )
+                )
+              )
+              .child(
+                div()
+                  .w_full()
+                  .text_size(12)
+                  .line_height("19px")
+                  .text_color(t.dim)
+                  .child(preview)
+              )
+          )
+      );
+  }
+
   /**
    * The prompt rail at the feed's right edge, centered: one thick line per
    * loaded prompt, oldest at the top. The line of the prompt being read
@@ -5157,11 +6255,17 @@ export default class AgentChat extends View {
     this.scrollFromBottom = Math.max(0, maxScroll - scrollY);
 
     const children = [];
-    const canFetchTranscript = Boolean(this.transcript?.hasEarlier) && !this.demo;
+    const canFetchTranscript =
+      Boolean(this.transcript?.hasEarlier) && !this.demo && !this.hasFrozenGenerations();
     // Live switch notices before a session exists are not screen history.
     const onlyNotices = this.blocks.every((block) => block.type === "notice");
     const canFetchCli =
-      !this.transcript?.path && !this.transcript?.sessionId && !this._cliExhausted && !this.demo && !onlyNotices;
+      !this.transcript?.path &&
+      !this.transcript?.sessionId &&
+      !this._cliExhausted &&
+      !this.demo &&
+      !onlyNotices &&
+      !this.hasFrozenGenerations();
     const hasEarlierRow = start > 0 || canFetchTranscript || canFetchCli;
     if (start > 0) children.push(this.renderLoadEarlier(t, cx, "memory"));
     else if (canFetchTranscript) children.push(this.renderLoadEarlier(t, cx, "transcript"));
@@ -5265,6 +6369,7 @@ export default class AgentChat extends View {
       // Over the feed but outside its viewport.
       .when(showOutline, (el) => el.child(this.renderPromptRail(outline, currentKey, t)))
       .when(Boolean(this.diffView), (el) => el.child(this.renderDiffView(t, monoFont)))
+      .when(Boolean(this.handoffView), (el) => el.child(this.renderHandoffView(t, cx)))
       // The row actions menu sits here, over the feed: it is a sibling of the
       // clipped viewport and is painted after every row.
       .when(this.contextMenu?.anchor === "feed", (el) => el.child(this.renderFeedMenu(t, cx)));
@@ -5299,7 +6404,11 @@ export default class AgentChat extends View {
 
   renderEmptyFeed(t) {
     const agent = findAgent(this.terminal);
-    const agentName = agentDisplayName(agent, this.terminal);
+    const agnosticHarness = this.agnostic ? this.stagedSelection?.harness || this.activeHarness() : "";
+    const agnosticMeta = agnosticHarness ? getHarness(agnosticHarness) : null;
+    const agentName = this.agnostic
+      ? agnosticMeta?.label || (this.terminal ? agentDisplayName(agent, this.terminal) : "New conversation")
+      : agentDisplayName(agent, this.terminal);
     const wsName = this.workspaceName();
 
     return v_flex()
@@ -5522,20 +6631,95 @@ export default class AgentChat extends View {
     this.pendingModel = null;
     this.pickerOpen = false;
     this.sessionMenuOpen = false;
-    this.refreshModels(cx);
+    if (this.unifiedPickerEnabled()) {
+      const machine = this.catalogMachine();
+      if (this.catalogLoadedFor !== machine) this.initUnifiedCatalog(cx);
+      else this.refreshUnifiedCatalog(cx, false);
+    } else {
+      this.refreshModels(cx);
+    }
     this.syncEffortSlider();
   }
 
   /** Swaps the control to the searchable model list and focuses its search. */
   openModelList(cx) {
     this.modelListOpen = true;
-    if (this.modelPickerContext().showSearch) {
+    const showSearch = this.unifiedPickerEnabled()
+      ? this.unifiedShowSearch()
+      : this.modelPickerContext().showSearch;
+    if (showSearch) {
       // The search input mounts on the next frame; focus it once it is there.
       cx.timer.after(30, (cx) => {
         if (this.modelListOpen) this.modelSearch.focus();
         cx.notify();
       });
     }
+    cx.notify();
+  }
+
+  /** Whether the unified search box is shown. */
+  unifiedShowSearch() {
+    const count = Array.isArray(this.catalog?.entries) ? this.catalog.entries.length : 0;
+    return count > MODEL_SEARCH_THRESHOLD;
+  }
+
+  /** Effort stops of the unified picker's current (or staged) catalog entry. */
+  unifiedEffortChoices() {
+    if (this.demo) return this.effortChoices();
+    const selection = this.currentUnifiedSelection();
+    const entry = selection ? this.findCatalogEntry(selection) : null;
+    let ids = Array.isArray(entry?.efforts) ? entry.efforts.slice() : [];
+    let currentId = selection?.effort ? String(selection.effort).toLowerCase() : null;
+    if (!currentId && entry?.defaultEffort) currentId = String(entry.defaultEffort).toLowerCase();
+    if (!currentId && ids.includes("default")) currentId = "default";
+    ids = [...new Set(ids.filter(Boolean).map(String))];
+    const currentIndex = resolveEffortIndex(ids, currentId);
+    const options = ids.map((id) => ({
+      id,
+      label: effortLabel(id) || id,
+      note: id === "default" ? "Model default" : null,
+    }));
+    return { options, currentId: options[currentIndex]?.id ?? null, currentIndex };
+  }
+
+  /** Stages a model from the unified list (no command, API call, or spawn yet). */
+  stageUnifiedEntry(entry, cx) {
+    const base = selectionFromEntry(entry);
+    if (!base) return;
+    const previous = this.currentUnifiedSelection();
+    if (
+      previous &&
+      previous.harness === base.harness &&
+      previous.modelId === base.modelId &&
+      previous.effort &&
+      (entry.efforts || []).includes(previous.effort)
+    ) {
+      base.effort = previous.effort;
+    }
+    this._selectionTouched = true;
+    this.stagedSelection = base;
+    this.modelSearch?.set_value("");
+    const { options } = this.unifiedEffortChoices();
+    if (options.length <= 1) {
+      this.closeModelMenu();
+    } else {
+      this.modelListOpen = false;
+      this.syncEffortSlider();
+    }
+    cx.notify();
+  }
+
+  /** Stages an effort stop in the unified picker (no runtime switch until Enter). */
+  stageUnifiedEffort(choice, cx) {
+    const base = this.currentUnifiedSelection();
+    if (!base || !choice) return;
+    this._selectionTouched = true;
+    this.stagedSelection = {
+      ...base,
+      effort: choice.id,
+      modelLabel: base.modelLabel || base.modelId || "",
+    };
+    this.closeModelMenu();
     cx.notify();
   }
 
@@ -5700,7 +6884,9 @@ export default class AgentChat extends View {
   /** Puts the effort slider on the choice the control is currently showing. */
   syncEffortSlider() {
     if (!this.effortSlider) return;
-    const { options, currentIndex } = this.effortChoices();
+    const { options, currentIndex } = this.unifiedPickerEnabled()
+      ? this.unifiedEffortChoices()
+      : this.effortChoices();
     // set_value runs synchronously; the flag keeps its change event from
     // counting as a drag and freezing later catalogue syncs.
     this._syncingSlider = true;
@@ -5710,16 +6896,23 @@ export default class AgentChat extends View {
 
   /** Releases the slider on a stop: applies the effort, or the staged model and effort together. */
   commitEffortSlider(value, cx) {
-    const { options } = this.effortChoices();
+    const { options } = this.unifiedPickerEnabled()
+      ? this.unifiedEffortChoices()
+      : this.effortChoices();
     if (options.length === 0) return;
     this.commitEffortIndex(effortIndexFromSlider(value, options.length), cx);
   }
 
   /** Applies one effort stop, from the slider release or a tick label. */
   commitEffortIndex(index, cx) {
-    const { options } = this.effortChoices();
+    const unified = this.unifiedPickerEnabled();
+    const { options } = unified ? this.unifiedEffortChoices() : this.effortChoices();
     const choice = options[index];
     if (!choice) return;
+    if (unified) {
+      this.stageUnifiedEffort(choice, cx);
+      return;
+    }
     if (this.pendingModel) this.applyPendingModel(choice, cx);
     else this.applyEffortChoice(choice, cx);
   }
@@ -5806,29 +6999,33 @@ export default class AgentChat extends View {
    * optimistically until the transcript confirms them.
    */
   switchClaudeModel(modelId, effortId, cx) {
-    if (!this.beginModelSelection(cx)) return;
+    if (!this.beginModelSelection(cx)) return Promise.resolve(false);
     this.setClaudePending(`/model ${modelId}`);
     if (effortId) this.setClaudePending(`/effort ${effortId}`);
     const terminal = this.terminal;
-    cx.spawn(async (cx) => {
-      try {
-        await this.sendTextToTerminal(`/model ${modelId}`);
-        if (effortId) {
-          // Claude applies the first command before it takes the next.
-          await new Promise((resolve) => cx.timer.after(350, resolve));
-          if (this.terminal !== terminal) return;
-          await this.sendTextToTerminal(`/effort ${effortId}`);
-        }
-        await this.update(cx);
-        // Re-read quickly instead of waiting for the 1 s poll.
-        for (let i = 0; i < 6 && this.claudePending; i++) {
-          await new Promise((resolve) => cx.timer.after(300, resolve));
+    return new Promise((resolveDone) => {
+      cx.spawn(async (cx) => {
+        try {
+          await this.sendTextToTerminal(`/model ${modelId}`);
+          if (effortId) {
+            // Claude applies the first command before it takes the next.
+            await new Promise((resolve) => cx.timer.after(350, resolve));
+            if (this.terminal !== terminal) return;
+            await this.sendTextToTerminal(`/effort ${effortId}`);
+          }
           await this.update(cx);
+          // Re-read quickly instead of waiting for the 1 s poll.
+          for (let i = 0; i < 6 && this.claudePending; i++) {
+            await new Promise((resolve) => cx.timer.after(300, resolve));
+            await this.update(cx);
+          }
+        } catch (err) {
+          this.flashNotice(err, cx);
+        } finally {
+          cx.notify();
+          resolveDone(true);
         }
-      } catch (err) {
-        this.flashNotice(err, cx);
-      }
-      cx.notify();
+      });
     });
   }
 
@@ -5837,7 +7034,7 @@ export default class AgentChat extends View {
     if (this.terminal && targetId) {
       this.agyPendingModel = { terminal: this.terminal, id: targetId, at: Date.now() };
     }
-    this.chooseModel(`/model ${targetId}`, cx);
+    return this.chooseModel(`/model ${targetId}`, cx);
   }
 
   /** Closes the picker and refuses while an image message is being typed. */
@@ -5889,21 +7086,25 @@ export default class AgentChat extends View {
 
   /** Switches models the way the agent itself does: a slash command typed into it. */
   chooseModel(command, cx) {
-    if (!this.beginModelSelection(cx)) return;
+    if (!this.beginModelSelection(cx)) return Promise.resolve(false);
     this.setClaudePending(command);
-    cx.spawn(async (cx) => {
-      try {
-        await this.sendTextToTerminal(command);
-        await this.update(cx);
-        // Claude confirms in its transcript a moment later: re-read quickly instead of waiting for the 1 s poll.
-        for (let i = 0; i < 6 && this.claudePending; i++) {
-          await new Promise((resolve) => cx.timer.after(300, resolve));
+    return new Promise((resolveDone) => {
+      cx.spawn(async (cx) => {
+        try {
+          await this.sendTextToTerminal(command);
           await this.update(cx);
+          // Claude confirms in its transcript a moment later: re-read quickly instead of waiting for the 1 s poll.
+          for (let i = 0; i < 6 && this.claudePending; i++) {
+            await new Promise((resolve) => cx.timer.after(300, resolve));
+            await this.update(cx);
+          }
+        } catch (err) {
+          this.flashNotice(err, cx);
+        } finally {
+          cx.notify();
+          resolveDone(true);
         }
-      } catch (err) {
-        this.flashNotice(err, cx);
-      }
-      cx.notify();
+      });
     });
   }
 
@@ -5915,34 +7116,37 @@ export default class AgentChat extends View {
    * @param {boolean} [effortOnly=false] Keep the model already selected in Codex.
    */
   switchCodexModel(model, effort, cx, effortOnly = false) {
-    if (!this.beginModelSelection(cx)) return;
+    if (!this.beginModelSelection(cx)) return Promise.resolve(false);
     const terminal = this.terminal;
     const models = this.codexModels;
     this.codexSwitching = true;
-    cx.spawn(async (cx) => {
-      try {
-        const text = await applyCodexModel({
-          model,
-          models,
-          effort,
-          effortOnly,
-          wait: (ms) => new Promise((resolve) => cx.timer.after(ms, resolve)),
-          send: (command) => this.sendTextToTerminal(command, { terminal }),
-          read: async () => {
-            const res = await hcOrThrow(["read", terminal, "--lines", "0", "--json"]);
-            return JSON.parse(res.stdout)?.text || "";
-          },
-        });
-        if (this.terminal === terminal) {
-          this.codexModelScreen = { terminal, text };
-          await this.update(cx);
+    return new Promise((resolveDone) => {
+      cx.spawn(async (cx) => {
+        try {
+          const text = await applyCodexModel({
+            model,
+            models,
+            effort,
+            effortOnly,
+            wait: (ms) => new Promise((resolve) => cx.timer.after(ms, resolve)),
+            send: (command) => this.sendTextToTerminal(command, { terminal }),
+            read: async () => {
+              const res = await hcOrThrow(["read", terminal, "--lines", "0", "--json"]);
+              return JSON.parse(res.stdout)?.text || "";
+            },
+          });
+          if (this.terminal === terminal) {
+            this.codexModelScreen = { terminal, text };
+            await this.update(cx);
+          }
+        } catch (err) {
+          if (this.terminal === terminal) this.flashNotice(err, cx);
+        } finally {
+          this.codexSwitching = false;
+          cx.notify();
+          resolveDone(true);
         }
-      } catch (err) {
-        if (this.terminal === terminal) this.flashNotice(err, cx);
-      } finally {
-        this.codexSwitching = false;
-        cx.notify();
-      }
+      });
     });
   }
 
@@ -5953,30 +7157,33 @@ export default class AgentChat extends View {
    * @param {any} cx
    */
   switchCopilotModel(model, effort, cx) {
-    if (!this.beginModelSelection(cx)) return;
+    if (!this.beginModelSelection(cx)) return Promise.resolve(false);
     const terminal = this.terminal;
     this.copilotSwitching = true;
-    cx.spawn(async (cx) => {
-      try {
-        const text = await applyCopilotModel({
-          model,
-          effort,
-          wait: (ms) => new Promise((resolve) => cx.timer.after(ms, resolve)),
-          keys: (ks) => hcOrThrow(["keys", terminal, ...ks]),
-          send: (command) => this.sendTextToTerminal(command, { terminal }),
-          read: async () => (await this.readLiveScreen(terminal)) || "",
-        });
-        if (this.terminal === terminal) {
-          this.copilotModelState = { terminal, model: model.label, effort: effort || null };
-          if (text) this.rawText = text;
-          await this.update(cx);
+    return new Promise((resolveDone) => {
+      cx.spawn(async (cx) => {
+        try {
+          const text = await applyCopilotModel({
+            model,
+            effort,
+            wait: (ms) => new Promise((resolve) => cx.timer.after(ms, resolve)),
+            keys: (ks) => hcOrThrow(["keys", terminal, ...ks]),
+            send: (command) => this.sendTextToTerminal(command, { terminal }),
+            read: async () => (await this.readLiveScreen(terminal)) || "",
+          });
+          if (this.terminal === terminal) {
+            this.copilotModelState = { terminal, model: model.label, effort: effort || null };
+            if (text) this.rawText = text;
+            await this.update(cx);
+          }
+        } catch (err) {
+          if (this.terminal === terminal) this.flashNotice(err, cx);
+        } finally {
+          this.copilotSwitching = false;
+          cx.notify();
+          resolveDone(true);
         }
-      } catch (err) {
-        if (this.terminal === terminal) this.flashNotice(err, cx);
-      } finally {
-        this.copilotSwitching = false;
-        cx.notify();
-      }
+      });
     });
   }
 
@@ -6114,35 +7321,40 @@ export default class AgentChat extends View {
         ? this.transcript.sessionId
         : null;
     if (!session) {
-      this.switchFreshOpenCodeModel(model, variant, cx);
-      return;
+      return this.switchFreshOpenCodeModel(model, variant, cx);
     }
     const on = terminalMachine(this.terminal);
-    cx.spawn(async (cx) => {
-      try {
-        const body = JSON.stringify({ model: openCodeModelRef(model, variant) });
-        const r = await exec("opencode", ["api", "--data", body, "POST", `/api/session/${session}/model`], { on });
-        if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim() || `exit ${r.code}`);
-        const name = model.name || model.modelID;
-        this.notice = variant ? `${name} · ${effortLabel(variant)} selected` : `${name} selected`;
-        cx.timer.after(2500, (cx) => {
-          this.notice = null;
+    return new Promise((resolveDone) => {
+      cx.spawn(async (cx) => {
+        try {
+          const body = JSON.stringify({ model: openCodeModelRef(model, variant) });
+          const r = await exec("opencode", ["api", "--data", body, "POST", `/api/session/${session}/model`], { on });
+          if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim() || `exit ${r.code}`);
+          const name = model.name || model.modelID;
+          this.notice = variant ? `${name} · ${effortLabel(variant)} selected` : `${name} selected`;
+          cx.timer.after(2500, (cx) => {
+            if (this.notice === `${name}${variant ? ` · ${effortLabel(variant)}` : ""} selected` || this.notice?.includes(name)) {
+              this.notice = null;
+              cx.notify();
+            }
+          });
+          // The server accepted it: show it now. The next poll reads the same
+          // values back from `session_v2` along with the switch notice.
+          const tr = this.transcript;
+          if (tr instanceof OpenCodeTranscript && tr.sessionId === session) {
+            tr.model = model.modelID;
+            tr.provider = model.providerID || null;
+            tr.effort = variant || null;
+          }
           cx.notify();
-        });
-        // The server accepted it: show it now. The next poll reads the same
-        // values back from `session_v2` along with the switch notice.
-        const tr = this.transcript;
-        if (tr instanceof OpenCodeTranscript && tr.sessionId === session) {
-          tr.model = model.modelID;
-          tr.provider = model.providerID || null;
-          tr.effort = variant || null;
+          cx.spawn(async (cx) => this.update(cx));
+        } catch (err) {
+          this.notice = `Could not switch model: ${err instanceof Error ? err.message : String(err)}`;
+        } finally {
+          cx.notify();
+          resolveDone(true);
         }
-        cx.notify();
-        cx.spawn(async (cx) => this.update(cx));
-      } catch (err) {
-        this.notice = `Could not switch model: ${err instanceof Error ? err.message : String(err)}`;
-      }
-      cx.notify();
+      });
     });
   }
 
@@ -6154,9 +7366,9 @@ export default class AgentChat extends View {
    * @param {any} cx
    */
   switchFreshOpenCodeModel(model, variant, cx) {
-    if (!this.beginModelSelection(cx)) return;
+    if (!this.beginModelSelection(cx)) return Promise.resolve(false);
     const terminal = this.terminal;
-    if (this.openCodeAttaching.has(terminal)) return;
+    if (this.openCodeAttaching.has(terminal)) return Promise.resolve(false);
     const on = terminalMachine(terminal);
     if (variant && !(model.variants || []).some((v) => v.id === variant)) variant = null;
     this.openCodeAttaching.add(terminal);
@@ -6168,33 +7380,437 @@ export default class AgentChat extends View {
       if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim() || `${command} exited ${r.code}`);
       return r.stdout.trim();
     };
-    cx.spawn(async (cx) => {
-      try {
-        await attachOpenCodeSession({
-          model,
-          variant,
-          wait: (ms) => new Promise((resolve) => cx.timer.after(ms, resolve)),
-          get: async () => JSON.parse((await hcOrThrow(["get", terminal, "--json"])).stdout),
-          read: async () => (await this.readLiveScreen(terminal)) || "",
-          api: async (method, path, body) => {
-            const out = await must("opencode", ["api", ...(body ? ["--data", JSON.stringify(body)] : []), method, path]);
-            return out ? JSON.parse(out) : null;
-          },
-          stop: (pid) => must("kill", ["-TERM", String(pid)]),
-          run: (line) =>
-            on ? must("hc", ["send", "--", terminalLocalAddress(terminal), line]) : hcOrThrow(["send", "--", terminal, line]),
-        });
-        const name = model.name || model.modelID;
-        this.flashNotice(variant ? `${name} · ${effortLabel(variant)} selected` : `${name} selected`, cx);
-        cx.spawn(async (cx) => this.update(cx));
-      } catch (err) {
-        // Stays up: it may name the command that reopens the session.
-        this.notice = `Could not switch model: ${err instanceof Error ? err.message : String(err)}`;
-      } finally {
-        this.openCodeAttaching.delete(terminal);
-      }
-      cx.notify();
+    return new Promise((resolveDone) => {
+      cx.spawn(async (cx) => {
+        try {
+          await attachOpenCodeSession({
+            model,
+            variant,
+            wait: (ms) => new Promise((resolve) => cx.timer.after(ms, resolve)),
+            get: async () => JSON.parse((await hcOrThrow(["get", terminal, "--json"])).stdout),
+            read: async () => (await this.readLiveScreen(terminal)) || "",
+            api: async (method, path, body) => {
+              const out = await must("opencode", ["api", ...(body ? ["--data", JSON.stringify(body)] : []), method, path]);
+              return out ? JSON.parse(out) : null;
+            },
+            stop: (pid) => must("kill", ["-TERM", String(pid)]),
+            run: (line) =>
+              on ? must("hc", ["send", "--", terminalLocalAddress(terminal), line]) : hcOrThrow(["send", "--", terminal, line]),
+          });
+          const name = model.name || model.modelID;
+          this.flashNotice(variant ? `${name} · ${effortLabel(variant)} selected` : `${name} selected`, cx);
+          cx.spawn(async (cx) => this.update(cx));
+        } catch (err) {
+          // Stays up: it may name the command that reopens the session.
+          this.notice = `Could not switch model: ${err instanceof Error ? err.message : String(err)}`;
+        } finally {
+          this.openCodeAttaching.delete(terminal);
+          cx.notify();
+          resolveDone(true);
+        }
+      });
     });
+  }
+
+  /** The unified picker's compact effort popover: staging only, never applying. */
+  renderUnifiedEffortControl(t, cx) {
+    const selection = this.currentUnifiedSelection();
+    const modelLabel = selection?.modelLabel || selection?.modelId || "Model";
+    const harnessLabel =
+      selection?.harnessLabel || (selection?.harness ? getHarness(selection.harness)?.label : null) || "";
+    const providerLabel =
+      [selection?.providerName, harnessLabel].filter(Boolean).filter((value, i, all) => all.indexOf(value) === i).join(" · ") ||
+      "Choose a harness and model";
+    const { options } = this.unifiedEffortChoices();
+    const value = Number(this.effortSlider?.value()) || 0;
+    const index = options.length ? effortIndexFromSlider(value, options.length) : -1;
+    const active = options[index] || null;
+    const hasEfforts = options.length > 0;
+
+    const slider = hasEfforts
+      ? Slider.new(this.effortSlider)
+          .axis("horizontal")
+          .w_full()
+          .px(2)
+          .child(
+            SliderTrack.new(this.effortSlider)
+              .flex()
+              .items_center()
+              .w_full()
+              .h(28)
+              .child(
+                SliderIndicator.new(this.effortSlider)
+                  .relative()
+                  .w_full()
+                  .h(8)
+                  .rounded(4)
+                  .bg(withAlpha(t.dim, "35"))
+                  .range_style((fill) => fill.rounded(4).bg(t.accent))
+                  .child(
+                    SliderThumb.new(this.effortSlider)
+                      .id("model-effort-thumb")
+                      .start(false)
+                      .size(20)
+                      .rounded(10)
+                      .ml(-10)
+                      .mt(-6)
+                      .bg(t.accent)
+                      .border_2()
+                      .border_color(t.raised)
+                  )
+              )
+          )
+      : null;
+
+    return v_flex()
+      .id("model-menu")
+      .w(340)
+      .max_w("100%")
+      .rounded(16)
+      .bg(t.raised)
+      .border_1()
+      .border_color(t.border)
+      .overflow_hidden()
+      .on_mouse_down_out((_e, cx) => this.dismissModelMenu(cx))
+      .p(8)
+      .child(
+        h_flex()
+          .id("model-menu-model-row")
+          .w_full()
+          .items_center()
+          .gap(8)
+          .px(8)
+          .py(7)
+          .rounded(9)
+          .cursor_pointer()
+          .hover((s) => s.bg(t.hover))
+          .on_click((_e, cx) => this.openModelList(cx))
+          .child(
+            v_flex()
+              .flex_1()
+              .min_w(0)
+              .child(div().truncate().text_size(13).font_semibold().text_color(t.foreground).child(modelLabel))
+              .when(Boolean(providerLabel), (el) =>
+                el.child(div().truncate().text_size(10.5).text_color(t.dim).child(providerLabel))
+              )
+          )
+          .child(div().flex_none().text_size(10.5).text_color(t.dim).child("Change"))
+          .child(svg("mods/agent-chat/icons/chevron-right.svg").size(10).flex_none().text_color(t.dim))
+      )
+      .when(Boolean(this.stagedSelection), (el) =>
+        el.child(
+          h_flex()
+            .mx(6)
+            .mb(4)
+            .px(8)
+            .py(5)
+            .rounded(7)
+            .bg(withAlpha(t.accent, "14"))
+            .items_center()
+            .gap(6)
+            .child(
+              div()
+                .flex_1()
+                .min_w(0)
+                .text_size(10.5)
+                .text_color(t.accent)
+                .child("Staged selection · applies when you press Enter on a prompt")
+            )
+        )
+      )
+      .child(
+        v_flex()
+          .w_full()
+          .px(8)
+          .pt(4)
+          .pb(4)
+          .gap(6)
+          .child(
+            h_flex()
+              .items_center()
+              .justify_between()
+              .child(div().text_size(10.5).font_semibold().text_color(t.dim).child("REASONING EFFORT"))
+              .when(Boolean(active), (el) =>
+                el.child(
+                  h_flex()
+                    .items_center()
+                    .gap(6)
+                    .child(renderEffortGlyph(active.id, t, true))
+                    .child(div().text_size(11.5).font_medium().text_color(t.accent).child(active.label))
+                )
+              )
+          )
+          .when(Boolean(slider), (el) => el.child(slider))
+          .when(hasEfforts, (el) =>
+            el.child(
+              div()
+                .relative()
+                .w_full()
+                .h(14)
+                .children(
+                  options.map((option, i) => {
+                    const pct = sliderValueForEffort(i, options.length);
+                    const label = div()
+                      .id(`effort-stop-${option.id}`)
+                      .absolute()
+                      .top(0)
+                      .cursor_pointer()
+                      .text_size(9.5)
+                      .text_color(i === index ? t.accent : t.dim)
+                      .when(i === index, (x) => x.font_medium())
+                      .hover((s) => s.text_color(t.foreground))
+                      .on_click((_e, cx) => this.commitEffortIndex(i, cx))
+                      .child(option.label);
+                    if (i === 0) return label.left(0).text_left();
+                    if (i === options.length - 1) return label.right(0).text_right();
+                    return label.left(`${pct}%`).ml(-30).w(60).text_center();
+                  })
+                )
+            )
+          )
+          .when(!hasEfforts, (el) =>
+            el.child(
+              div()
+                .py(4)
+                .text_size(11.5)
+                .text_color(t.dim)
+                .child(
+                  this.catalogLoading
+                    ? "Loading model details…"
+                    : selection
+                      ? "This model has no effort levels."
+                      : "Open the model list to choose a harness and model."
+                )
+            )
+          )
+          .when(hasEfforts, (el) =>
+            el.child(
+              div()
+                .text_size(10)
+                .text_color(t.dim)
+                .child(
+                  this._effortDragging
+                    ? "Release to stage"
+                    : "Staged here; nothing is switched until you send"
+                )
+            )
+          )
+      );
+  }
+
+  /** The unified list grouped by harness (active first), with search and no dedup. */
+  renderUnifiedModelList(t, cx, maxH) {
+    const selection = this.currentUnifiedSelection();
+    const activeHarness = selection?.harness || this.activeHarness();
+    const showSearch = this.unifiedShowSearch();
+    const query = showSearch ? (this.modelSearch?.value() || "").trim() : "";
+    const groups = groupCatalogForPicker(this.catalog?.entries || [], { activeHarness, query });
+    const row = (id, title, note, selected, onClick) =>
+      h_flex()
+        .id(id)
+        .items_center()
+        .gap(10)
+        .px(10)
+        .py(6)
+        .rounded(8)
+        .cursor_pointer()
+        .hover((s) => s.bg(t.hover))
+        .on_click(onClick)
+        .child(
+          v_flex()
+            .flex_1()
+            .min_w(0)
+            .child(
+              div()
+                .truncate()
+                .text_size(12.5)
+                .font_medium()
+                .text_color(selected ? t.accent : t.foreground)
+                .child(title)
+            )
+            .when(Boolean(note), (el) =>
+              el.child(div().truncate().text_size(11).text_color(t.dim).child(note))
+            )
+        )
+        .when(selected, (el) => el.child(svg("mods/agent-chat/icons/check.svg").size(13).text_color(t.accent)));
+
+    const modelRows = [];
+    for (const group of groups) {
+      const program =
+        this.known.find(
+          (candidate) =>
+            normalizeHarnessId(candidate.key) === group.harness ||
+            normalizeHarnessId(candidate.name) === group.harness
+        ) || null;
+      modelRows.push(
+        div()
+          .px(10)
+          .pt(6)
+          .pb(2)
+          .child(
+            h_flex()
+              .items_center()
+              .gap(6)
+              .when(Boolean(program), (el) => el.child(iconFor(program, 12, t.accent)))
+              .when(!program, (el) =>
+                el.child(svg("mods/agent-chat/icons/bot.svg").size(12).text_color(t.dim))
+              )
+              .child(div().text_size(10.5).font_semibold().text_color(t.dim).child(group.label))
+              .child(
+                div()
+                  .px(5)
+                  .py(1)
+                  .rounded(4)
+                  .bg(t.background)
+                  .text_size(9.5)
+                  .text_color(group.active ? t.accent : t.dim)
+                  .child(group.active ? "active" : group.harness)
+              )
+          )
+      );
+      for (const entry of group.entries) {
+        const selected = Boolean(
+          selection &&
+            normalizeHarnessId(selection.harness) === group.harness &&
+            String(selection.modelId || "") === String(entry.id) &&
+            (selection.providerID || null) === (entry.providerID || null)
+        );
+        const note = [entry.providerName, entry.id !== entry.label ? entry.id : null]
+          .filter(Boolean)
+          .join(" · ");
+        const id = `model-${group.harness}-${entry.providerID || "none"}-${entry.id}`;
+        modelRows.push(
+          row(id, entry.label || entry.id, note, selected, (_e, cx) => this.stageUnifiedEntry(entry, cx))
+        );
+      }
+    }
+
+    if (modelRows.length === 0) {
+      modelRows.push(
+        div()
+          .px(10)
+          .py(12)
+          .text_size(12)
+          .text_color(t.dim)
+          .child(
+            query
+              ? `No models match "${query}".`
+              : this.catalogLoading
+                ? "Loading models…"
+                : "No models available yet."
+          )
+      );
+    }
+
+    return v_flex()
+      .id("model-menu")
+      .w(340)
+      .max_w("100%")
+      .max_h(maxH)
+      .rounded(16)
+      .bg(t.raised)
+      .border_1()
+      .border_color(t.border)
+      .overflow_hidden()
+      .on_mouse_down_out((_e, cx) => this.dismissModelMenu(cx))
+      .child(
+        h_flex()
+          .w_full()
+          .items_center()
+          .gap(8)
+          .px(12)
+          .py(9)
+          .border_b(1)
+          .border_color(t.border)
+          .child(
+            h_flex()
+              .id("model-menu-back")
+              .flex_none()
+              .items_center()
+              .gap(4)
+              .px(6)
+              .py(3)
+              .rounded(6)
+              .cursor_pointer()
+              .hover((s) => s.bg(t.hover))
+              .on_click((_e, cx) => this.backToEffort(cx))
+              .child(div().text_size(13).text_color(t.dim).child("‹"))
+              .child(div().text_size(11.5).text_color(t.dim).child("Effort"))
+          )
+          .child(
+            div()
+              .flex_1()
+              .min_w(0)
+              .truncate()
+              .text_size(11.5)
+              .text_color(t.dim)
+              .child(selection?.modelLabel || selection?.modelId || "Models")
+          )
+          .when(this.catalogLoading, (el) =>
+            el.child(svg("mods/agent-chat/icons/refresh.svg").size(11).text_color(t.dim).spin(900))
+          )
+      )
+      .when(showSearch, (el) =>
+        el.child(
+          h_flex()
+            .flex_none()
+            .items_center()
+            .gap(6)
+            .mx(8)
+            .mt(8)
+            .px(8)
+            .h(28)
+            .rounded(8)
+            .bg(t.background)
+            .border_1()
+            .border_color(t.border)
+            .child(svg("mods/agent-chat/icons/search.svg").size(12).flex_none().text_color(t.dim))
+            .child(
+              div()
+                .flex_1()
+                .min_w(0)
+                .child(Input.new(this.modelSearch).w_full().text_size(12).text_color(t.foreground))
+            )
+            .when(Boolean(query), (bar) =>
+              bar.child(
+                div()
+                  .id("model-search-clear")
+                  .cursor_pointer()
+                  .px(4)
+                  .text_size(13)
+                  .text_color(t.dim)
+                  .hover((s) => s.text_color(t.foreground))
+                  .on_click((_e, cx) => {
+                    this.modelSearch.set_value("");
+                    cx.notify();
+                  })
+                  .child("×")
+              )
+            )
+        )
+      )
+      .child(
+        v_flex()
+          .relative()
+          .h(Math.min(320, Math.max(140, maxH - 86)))
+          .child(
+            v_flex()
+              .id("model-menu-models-list")
+              .size_full()
+              .overflow_y_scroll()
+              .p(8)
+              .children(modelRows)
+          )
+          .child(
+            Scrollbar.vertical("model-menu-models-list")
+              .mode("always")
+              .absolute()
+              .top(0)
+              .bottom(0)
+              .right(0)
+              .w(6)
+          )
+      );
   }
 
   /**
@@ -6203,6 +7819,11 @@ export default class AgentChat extends View {
    * menu inside the room left above the composer.
    */
   renderModelMenu(t, cx, maxH = 420) {
+    if (this.unifiedPickerEnabled()) {
+      return this.modelListOpen
+        ? this.renderUnifiedModelList(t, cx, maxH)
+        : this.renderUnifiedEffortControl(t, cx);
+    }
     return this.modelListOpen ? this.renderModelList(t, cx, maxH) : this.renderEffortControl(t, cx);
   }
 
@@ -6841,6 +8462,96 @@ export default class AgentChat extends View {
       );
   }
 
+  /** Banner above the composer for queued switches and boot/blocked status. */
+  renderRouterBanner(t, cx) {
+    const pending = this.pendingSwitch;
+    const boot = this.bootStatus;
+    if (!pending && !boot) return null;
+    const button = (id, label, primary, onClick) =>
+      h_flex()
+        .id(id)
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .px(10)
+        .py(4)
+        .rounded(7)
+        .cursor_pointer()
+        .when(primary, (el) => el.bg(withAlpha(t.accent, "22")).border_1().border_color(withAlpha(t.accent, "80")))
+        .when(!primary, (el) => el.bg(t.background).border_1().border_color(t.border))
+        .hover((s) => s.bg(t.hover))
+        .on_click((event, cx) => {
+          cx.stop_propagation?.();
+          onClick(event, cx);
+        })
+        .child(
+          div()
+            .text_size(11.5)
+            .font_medium()
+            .text_color(primary ? t.accent : t.foreground)
+            .child(label)
+        );
+
+    if (pending) {
+      const fromLabel = pending.fromLabel || this.selectionHarnessLabel({ harness: this.activeHarness() });
+      const toLabel = pending.toLabel || this.selectionHarnessLabel(pending.target);
+      const message =
+        pending.message ||
+        `Waiting for ${fromLabel} to finish before switching to ${toLabel}…`;
+      return h_flex()
+        .id("router-pending-switch-banner")
+        .w_full()
+        .max_w(COLUMN)
+        .mb(6)
+        .px(12)
+        .py(8)
+        .gap(10)
+        .items_center()
+        .rounded(12)
+        .bg(t.raised)
+        .border_1()
+        .border_color(withAlpha(t.blocked || t.accent, "70"))
+        .child(svg("mods/agent-chat/icons/corner-up-right.svg").size(13).flex_none().text_color(t.blocked || t.accent))
+        .child(div().flex_1().min_w(0).text_size(12).text_color(t.foreground).child(message))
+        .child(button("router-pending-cancel", "Cancel", false, (_e, cx) => this.cancelPendingSwitch(cx)))
+        .child(button("router-pending-stop", "Stop & switch", true, (_e, cx) => this.stopAndSwitchPending(cx)));
+    }
+
+    if (boot) {
+      const message = boot.message || `Starting ${boot.label || "harness"}…`;
+      const address = boot.address || null;
+      return h_flex()
+        .id("router-boot-banner")
+        .w_full()
+        .max_w(COLUMN)
+        .mb(6)
+        .px(12)
+        .py(8)
+        .gap(10)
+        .items_center()
+        .rounded(12)
+        .bg(t.raised)
+        .border_1()
+        .border_color(withAlpha(boot.blocked ? t.blocked || t.accent : t.border, boot.blocked ? "80" : "ff"))
+        .child(
+          svg(boot.blocked ? "mods/agent-chat/icons/shield-alert.svg" : "mods/agent-chat/icons/refresh.svg")
+            .size(13)
+            .flex_none()
+            .text_color(boot.blocked ? t.blocked || t.accent : t.working)
+            .when(!boot.blocked, (el) => el.spin(900))
+        )
+        .child(div().flex_1().min_w(0).text_size(12).text_color(t.foreground).child(message))
+        .when(Boolean(address && boot.blocked), (el) =>
+          el.child(
+            button("router-boot-open", "Open harness", true, () => {
+              if (address) run("terminal.peek", { terminal: address });
+            })
+          )
+        );
+    }
+    return null;
+  }
+
   /**
    * Main composer surface with the model/effort trigger, primary actions, and
    * the bottom workspace context strip.
@@ -6873,7 +8584,7 @@ export default class AgentChat extends View {
     const queued = this.currentQueue().filter(({ id }) => id !== this._activeQueuedMessageId);
     const isQueueMode = this.sendMode === "queue";
 
-    const currentModelInfo = this.currentModelInfo();
+    const currentModelInfo = this.pickerTriggerInfo();
 
     return v_flex()
       .id("chat-composer-area")
@@ -6983,6 +8694,9 @@ export default class AgentChat extends View {
               })
             )
         )
+      )
+      .when(Boolean(this.pendingSwitch || this.bootStatus), (el) =>
+        el.child(this.renderRouterBanner(t, cx))
       )
       // Composer surface card
       .child(
@@ -7148,6 +8862,11 @@ export default class AgentChat extends View {
                       .cursor_pointer()
                       .when(this.modelMenuOpen, (el) => el.bg(t.hover))
                       .hover((s) => s.bg(t.hover))
+                      .tooltip(
+                        currentModelInfo.harnessLabel
+                          ? `${currentModelInfo.harnessLabel} · ${currentModelInfo.model || "Model"}`
+                          : "Model"
+                      )
                       .on_click((_e, cx) => {
                         if (this.consumeMenuDismissal()) return;
                         if (this.modelMenuOpen) this.closeModelMenu();
@@ -7265,7 +8984,13 @@ export default class AgentChat extends View {
                     div()
                       .text_size(11.5)
                       .text_color(t.foreground)
-                      .child(this.demo ? "Preview" : this.followFocused ? "Auto" : (this.terminal || "Agent"))
+                      .child(
+                        this.demo
+                          ? "Preview"
+                          : this.followFocused
+                            ? "Auto"
+                            : this.terminal || this.stagedSelection?.harnessLabel || "Agent"
+                      )
                   )
                   .child(svg("mods/agent-chat/icons/chevron-down.svg").size(10).flex_none().text_color(t.dim))
               )
@@ -7312,6 +9037,17 @@ export default class AgentChat extends View {
         type: "user",
         text: "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12",
       },
+      {
+        type: "seam",
+        id: "seam-test",
+        fromHarness: "claude-code",
+        fromModel: "Claude Opus 5.5",
+        toHarness: "codex",
+        toModel: "Codex GPT-5.4",
+        fromTerminal: "t1",
+        handoffPath: "/tmp/herdr-handoff.test/handoff.md",
+        digestPreview: "Test handoff digest",
+      },
       { type: "thought", text: "**Analyzing code** to find references.", duration: "1s", summary: "test" },
       { type: "thought", text: "Streaming live thought sentence without heading.", status: "running" },
       { type: "tool", title: "read file", detail: "read content", status: "done", action: "read" },
@@ -7341,6 +9077,16 @@ export default class AgentChat extends View {
       },
     ]);
     const saved = {
+      terminal: this.terminal,
+      demo: this.demo,
+      agnostic: this.agnostic,
+      catalog: this.catalog,
+      catalogLoading: this.catalogLoading,
+      stagedSelection: this.stagedSelection,
+      pendingSwitch: this.pendingSwitch,
+      bootStatus: this.bootStatus,
+      handoffView: this.handoffView,
+      activeBlocks: this.activeBlocks,
       pickerOpen: this.pickerOpen,
       modelMenuOpen: this.modelMenuOpen,
       modelListOpen: this.modelListOpen,
@@ -7397,6 +9143,78 @@ export default class AgentChat extends View {
     this.effortSlider.set_value(50);
     out.push(this.renderModelMenu(t, cx));
     this.pendingModel = null;
+    // Unified picker (both views), router banners, handoff overlay and the
+    // View harness button get materialized here too.
+    this.demo = null;
+    this.catalogLoading = false;
+    this.catalog = {
+      updatedAt: Date.now(),
+      installed: ["claude-code", "codex"],
+      byHarness: {},
+      entries: [
+        {
+          key: "claude-code::opus",
+          harness: "claude-code",
+          harnessLabel: "Claude Code",
+          id: "opus",
+          label: "Claude Opus 5.5",
+          providerID: null,
+          providerName: null,
+          efforts: ["low", "medium", "high"],
+          defaultEffort: "high",
+        },
+        {
+          key: "codex::gpt-5.4",
+          harness: "codex",
+          harnessLabel: "Codex",
+          id: "gpt-5.4",
+          label: "Codex GPT-5.4",
+          providerID: null,
+          providerName: null,
+          efforts: ["medium", "high"],
+          defaultEffort: "high",
+        },
+      ],
+    };
+    this.stagedSelection = {
+      harness: "claude-code",
+      modelId: "opus",
+      modelLabel: "Claude Opus 5.5",
+      providerID: null,
+      providerName: null,
+      harnessLabel: "Claude Code",
+      effort: "high",
+    };
+    this.effortSlider.set_value(50);
+    out.push(this.renderUnifiedEffortControl(t, cx));
+    out.push(this.renderUnifiedModelList(t, cx, 420));
+    this.pendingSwitch = {
+      target: { harness: "codex", modelId: "gpt-5.4", modelLabel: "Codex GPT-5.4", effort: "high" },
+      prompt: "queued prompt",
+      draft: "queued prompt",
+      contextSuffix: "",
+      fromLabel: "Claude Code",
+      toLabel: "Codex",
+    };
+    out.push(this.renderRouterBanner(t, cx));
+    this.pendingSwitch = null;
+    this.bootStatus = {
+      phase: "blocked",
+      message: "Waiting for Codex…",
+      label: "Codex",
+      address: "t2",
+      blocked: true,
+    };
+    out.push(this.renderRouterBanner(t, cx));
+    this.bootStatus = { phase: "starting", message: "Starting Codex…", label: "Codex", blocked: false };
+    out.push(this.renderRouterBanner(t, cx));
+    this.bootStatus = null;
+    const seamSample = samples.find((block) => block.type === "seam");
+    this.handoffView = seamSample;
+    out.push(this.renderHandoffView(t, cx));
+    this.handoffView = null;
+    this.terminal = "t1";
+    out.push(this.renderViewHarnessButton(t));
     out.push(this.renderDrawerOverlay(t, cx));
     this.pickerOpen = false;
     out.push(this.renderDrawerOverlay(t, cx));
@@ -7454,11 +9272,60 @@ export default class AgentChat extends View {
     }
   }
 
+  /** Compact top-right button that peeks the active harness terminal. */
+  renderViewHarnessButton(t) {
+    if (!this.terminal) return null;
+    const harness = this.activeHarness();
+    const label = getHarness(harness)?.label || harness || "harness";
+    const address = this.terminal;
+    return h_flex()
+      .id("chat-view-harness")
+      .absolute()
+      .top(10)
+      .right(12)
+      .items_center()
+      .gap(5)
+      .px(8)
+      .py(4)
+      .rounded(8)
+      .bg(t.raised)
+      .border_1()
+      .border_color(t.border)
+      .cursor_pointer()
+      .hover((s) => s.bg(t.hover))
+      .tooltip(`View harness · ${label} (${address})`)
+      .on_click((_event, cx) => {
+        cx.stop_propagation?.();
+        if (address && address !== "demo") run("terminal.peek", { terminal: address });
+      })
+      .child(svg("mods/agent-chat/icons/eye.svg").size(12).text_color(t.dim))
+      .child(div().text_size(11.5).text_color(t.foreground).child("View harness"));
+  }
+
+  /**
+   * Bounded final cleanup on close: removes only background harness terminals
+   * owned by this chat, never external (`owned: false`) terminals.
+   * @param {any} cx
+   */
+  async close(cx) {
+    if (this.demo || !this.conversation) return;
+    const owned = ownedTerminals(this.conversation);
+    if (owned.length === 0) return;
+    try {
+      await closeOwnedTerminals({ exec, conversation: this.conversation });
+    } catch (_e) {}
+  }
+
   render(cx) {
     const t = theme();
     const monoFont = settings().font_family ?? "JetBrains Mono";
 
-    if (!this.terminal) {
+    if (checking() && !this.demo && !this._verifiedPaths) {
+      this._verifiedPaths = true;
+      this.renderVerificationSample(t, monoFont, cx);
+    }
+
+    if (!this.terminal && !this.agnostic) {
       if (!this._verifiedPaths) {
         this._verifiedPaths = true;
         this.renderVerificationSample(t, monoFont, cx);
@@ -7533,6 +9400,7 @@ export default class AgentChat extends View {
       .bg(t.background)
       .child(this.renderFeed(t, monoFont, cx))
       .child(this.renderComposer(t, cx))
+      .when(Boolean(this.terminal), (el) => el.child(this.renderViewHarnessButton(t)))
       // Floating, in the root so it covers the feed instead of shrinking it.
       .when(this.pickerOpen || this.modelMenuOpen || this.sessionMenuOpen, (el) =>
         el.child(this.renderDrawerOverlay(t, cx))

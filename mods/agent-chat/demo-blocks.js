@@ -268,11 +268,97 @@ export function demoItems(style = "opencode", part = null) {
   ];
 }
 
+/** Two-generation conversation with a portable-handoff seam between them. */
+function multiBlocks() {
+  const first = itemsToBlocks(
+    [
+      {
+        type: "user",
+        text: "Add a retry policy to the sync client and cover it with tests.",
+      },
+      {
+        type: "tool",
+        name: "edit",
+        input: {
+          file_path: "src/sync-client.js",
+          old_string: "await send(request);",
+          new_string: "await sendWithRetry(request, { attempts: 4, backoffMs: 250 });",
+        },
+        title: "edit · sync-client.js",
+        detail: "+ await sendWithRetry(request, { attempts: 4, backoffMs: 250 });",
+        status: "done",
+        action: "edit",
+      },
+      {
+        type: "tool",
+        name: "bash",
+        input: { command: "npm test -- sync-client" },
+        title: "bash · npm test -- sync-client",
+        detail: "✔ retries transient failures\n✔ stops after the fourth attempt\nℹ pass 12",
+        status: "done",
+        action: "command",
+      },
+      {
+        type: "assistant",
+        text: "## Retry policy\n\nThe sync client now retries transient failures with exponential backoff (250 ms, 500 ms, 1 s) up to four attempts. Tests cover success after a retry and the final failure path.",
+        seq: 2,
+      },
+    ],
+    false
+  );
+
+  const second = itemsToBlocks(
+    [
+      {
+        type: "user",
+        text: "Continue from here: port the same retry policy to the upload worker and verify the failure path.",
+      },
+      {
+        type: "tool",
+        name: "read",
+        input: { file_path: "src/upload-worker.js" },
+        title: "read · upload-worker.js",
+        detail: "export async function upload(job) {\n  return post(job);\n}",
+        status: "done",
+        action: "read",
+      },
+      {
+        type: "assistant",
+        text: "The upload worker now shares `sendWithRetry`, with the same four-attempt budget and exponential backoff. Its failure-path test asserts the last error is surfaced after the final attempt.",
+        seq: 4,
+      },
+    ],
+    false
+  );
+
+  const seam = {
+    type: "seam",
+    id: "seam-demo-multi",
+    fromHarness: "claude-code",
+    fromModel: "Claude Opus",
+    toHarness: "codex",
+    toModel: "Codex GPT-5.4",
+    fromTerminal: "t1",
+    handoffPath: "/tmp/herdr-handoff.multi/handoff.md",
+    digestPreview:
+      "# Handoff context From: Claude Code → Codex · Initial goal: Add a retry policy to the sync client · Edited files: src/sync-client.js (+1 −1)",
+    at: "2026-01-02T03:04:05.000Z",
+    generationIndex: 1,
+  };
+
+  return [
+    ...first.map((block) => ({ ...block, generationIndex: 0 })),
+    seam,
+    ...second.map((block) => ({ ...block, generationIndex: 1 })),
+  ];
+}
+
 /**
  * Feed blocks for the demo conversation.
- * @param {"opencode"|"claude"} [style]
+ * @param {"opencode"|"claude"|"preview"|"multi"} [style]
  * @returns {Array<object>}
  */
 export function demoBlocks(style = "opencode", part = null) {
+  if (style === "multi") return multiBlocks();
   return itemsToBlocks(demoItems(style, part), false);
 }
