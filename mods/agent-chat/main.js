@@ -1440,7 +1440,17 @@ export default class AgentChat extends View {
       // slot back, and the next read once shown watches again.
       if (!shown) this.syncTranscriptWatch(cx, null);
     }
-    if (!shown) return;
+    if (!shown) {
+      // Queued messages should still dispatch when the agent finishes while this tab is hidden.
+      if (this.terminal && !this._activeQueuedMessageId && this.currentQueue().length > 0) {
+        const liveStatus = findAgent(this.terminal)?.status;
+        if (["idle", "done"].includes(liveStatus)) {
+          this.status = liveStatus;
+          this.drainQueue(cx);
+        }
+      }
+      return;
+    }
     // Scrolled into a turn whose prompt is not loaded: page earlier batches in,
     // the way "Load earlier messages" does, one per poll, until one holds it.
     // The budget counts batches read in a row without finding a prompt.
