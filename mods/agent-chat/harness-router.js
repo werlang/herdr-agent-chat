@@ -30,6 +30,7 @@ import { agentReference } from "./agent-reference.js";
 
 const DEFAULT_BOOT_TIMEOUT_MS = 30_000;
 const DEFAULT_BOOT_POLL_MS = 250;
+const DEFAULT_BLOCKED_PEEK_DELAY_MS = 3_000;
 
 /** Human label for a harness id/alias. */
 export function formatHarnessLabel(harness) {
@@ -239,8 +240,10 @@ async function waitForTerminalReady({
   now,
   timeoutMs,
   pollMs,
+  blockedPeekDelayMs = DEFAULT_BLOCKED_PEEK_DELAY_MS,
 } = {}) {
   let peeked = false;
+  let blockedSince = null;
   const deadline = now() + timeoutMs;
   for (;;) {
     const res = await exec("hc", ["get", address, "--json"]);
@@ -253,13 +256,19 @@ async function waitForTerminalReady({
     }
     const state = statusWordOf(info);
     if (state === "blocked") {
-      if (!peeked) {
+      const t = now();
+      if (blockedSince === null) blockedSince = t;
+      if (!peeked && t - blockedSince >= blockedPeekDelayMs) {
         peeked = true;
         try {
           await run("terminal.peek", { terminal: address });
         } catch (_err) {}
       }
-      await onBlocked({ address, info, peeked: true });
+      if (peeked) {
+        await onBlocked({ address, info, peeked: true });
+      }
+    } else {
+      blockedSince = null;
     }
     if (state === "idle" || state === "done") {
       return { state, info };
@@ -286,6 +295,7 @@ export async function spawnHarness({
   now = () => Date.now(),
   timeoutMs = DEFAULT_BOOT_TIMEOUT_MS,
   pollMs = DEFAULT_BOOT_POLL_MS,
+  blockedPeekDelayMs = DEFAULT_BLOCKED_PEEK_DELAY_MS,
   onStatus = () => {},
   onBlocked = () => {},
 } = {}) {
@@ -324,6 +334,7 @@ export async function spawnHarness({
       now,
       timeoutMs,
       pollMs,
+      blockedPeekDelayMs,
     });
     return {
       address,
@@ -437,6 +448,7 @@ export async function routePrompt({
   now = () => Date.now(),
   timeoutMs = DEFAULT_BOOT_TIMEOUT_MS,
   pollMs = DEFAULT_BOOT_POLL_MS,
+  blockedPeekDelayMs = DEFAULT_BLOCKED_PEEK_DELAY_MS,
   skipBusyWait = false,
   applyNativeSwitch = null,
   deliver = null,
@@ -620,6 +632,7 @@ export async function routePrompt({
         now,
         timeoutMs,
         pollMs,
+        blockedPeekDelayMs,
         onStatus: (status) =>
           onStatus({
             ...status,
@@ -708,6 +721,7 @@ export async function routePrompt({
       now,
       timeoutMs,
       pollMs,
+      blockedPeekDelayMs,
       onStatus: (status) =>
         onStatus({
           ...status,

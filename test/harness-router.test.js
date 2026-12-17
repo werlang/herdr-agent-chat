@@ -396,10 +396,11 @@ test("busy cross-harness switch queues until the current harness settles and can
   assert.equal(delivered.length, 1);
 });
 
-test("boot blocked peeks the new terminal once and keeps waiting for readiness", async () => {
+test("boot blocked peeks the new terminal once after persisting and keeps waiting for readiness", async () => {
   const storage = memoryStorage();
   const { exec, calls } = fakeExec({
     states: [
+      { state: "live", status: { state: "blocked" } },
       { state: "live", status: { state: "blocked" } },
       { state: "live", status: { state: "blocked" } },
       { state: "live", status: { state: "idle" } },
@@ -408,6 +409,7 @@ test("boot blocked peeks the new terminal once and keeps waiting for readiness",
   const peeked = [];
   const blocked = [];
   const delivered = [];
+  let clock = 0;
   const result = await routePrompt({
     conversation: createConversation({ id: "conv-blocked", cwd: "/work/app" }),
     terminal: null,
@@ -416,6 +418,12 @@ test("boot blocked peeks the new terminal once and keeps waiting for readiness",
     cwd: "/work/app",
     exec,
     storage,
+    now: () => clock,
+    wait: async (ms) => {
+      clock += ms;
+    },
+    pollMs: 1_500,
+    blockedPeekDelayMs: 3_000,
     run: (name, args) => {
       peeked.push({ name, args });
       return null;
@@ -427,8 +435,46 @@ test("boot blocked peeks the new terminal once and keeps waiting for readiness",
   assert.equal(result.action, "spawn");
   assert.equal(delivered.length, 1);
   assert.deepEqual(peeked, [{ name: "terminal.peek", args: { terminal: "t2" } }]);
-  assert.equal(blocked.length, 2);
-  assert.equal(calls.filter((call) => call.command === "hc" && call.args[0] === "get").length, 3);
+  assert.equal(blocked.length, 1);
+  assert.equal(calls.filter((call) => call.command === "hc" && call.args[0] === "get").length, 4);
+});
+
+test("transient boot blocked does not peek when harness becomes ready before delay", async () => {
+  const storage = memoryStorage();
+  const { exec } = fakeExec({
+    states: [
+      { state: "live", status: { state: "blocked" } },
+      { state: "live", status: { state: "idle" } },
+    ],
+  });
+  const peeked = [];
+  const blocked = [];
+  let clock = 0;
+  const result = await routePrompt({
+    conversation: createConversation({ id: "conv-transient-blocked", cwd: "/work/app" }),
+    terminal: null,
+    selection: { harness: "antigravity", modelId: "gemini-4-neon", effort: "low" },
+    prompt: "Start cleanly",
+    cwd: "/work/app",
+    exec,
+    storage,
+    now: () => clock,
+    wait: async (ms) => {
+      clock += ms;
+    },
+    pollMs: 400,
+    blockedPeekDelayMs: 3_000,
+    run: (name, args) => {
+      peeked.push({ name, args });
+      return null;
+    },
+    onBlocked: (payload) => blocked.push(payload),
+    deliver: async () => {},
+  });
+
+  assert.equal(result.action, "spawn");
+  assert.deepEqual(peeked, []);
+  assert.equal(blocked.length, 0);
 });
 
 test("boot failure cleans up the new terminal, keeps the previous harness and restores the draft", async () => {
