@@ -1446,6 +1446,9 @@ export default class AgentChat extends View {
         // here; otherwise its last snapshot (often "working") stays in the
         // Agents panel until the pane is shown again.
         this.publishActiveTerminal();
+      } else {
+        // Switching to this chat tab acknowledges a finished (`done`) turn.
+        this.markTerminalRead(cx);
       }
     }
     if (!shown) {
@@ -9570,14 +9573,15 @@ export default class AgentChat extends View {
     // source for the Agents panel. Hidden chats fall back to the live terminal
     // status there instead of publishing a stale snapshot.
     const status = this.isShown() ? this.status : null;
-    const sig = `${pane}:${address}:${label}:${conversationId || ""}:${status || ""}`;
+    const doneRead = this._doneReadFor === address;
+    const sig = `${pane}:${address}:${label}:${conversationId || ""}:${status || ""}:${doneRead ? 1 : 0}`;
     if (this._publishedTerminalSig === sig) return;
     this._publishedTerminalSig = sig;
     try {
       const prev = shared("agent-chat.activeTerminals") || {};
       setShared("agent-chat.activeTerminals", {
         ...prev,
-        [pane]: { terminal: address, harness, label, conversationId, status },
+        [pane]: { terminal: address, harness, label, conversationId, status, doneRead },
       });
     } catch (_e) {}
   }
