@@ -149,6 +149,7 @@ import {
   cancelPendingSwitch,
   closeOwnedTerminals,
   pendingSwitchReady,
+  resolveSpaceFolder,
   routePrompt,
   selectionFromEntry,
 } from "./harness-router.js";
@@ -626,9 +627,6 @@ export default class AgentChat extends View {
     this._clockId = `working-${Math.random().toString(36).slice(2)}`;
     this.workingClock = clockFor(this._clockId);
     this.workingLine = cx.new(WorkingLine, { id: this._clockId });
-    const activeSpace = spaces().find((sp) => sp.active) || null;
-    this.machine = activeSpace?.machine ?? null;
-    this.cwd = activeSpace?.folder || "";
     this.demo = p?.demo ? String(p.demo) : null;
     // Without a target terminal (explicit or found by follow-focused), open
     // as a harness-agnostic conversation that spawns only on the first prompt.
@@ -640,6 +638,11 @@ export default class AgentChat extends View {
     this.followFocused = Boolean(followedTerminal) && !explicitTerminal;
     this.hostTerminal = p?.terminal || null;
     this._paneId = p?.pane || null;
+    const allSpaces = spaces();
+    const allPanes = panes();
+    const ownerSpace = this.ownerSpace(allSpaces, allPanes);
+    this.machine = ownerSpace?.machine ?? null;
+    this.cwd = String(p?.folder || p?.cwd || "").trim() || this.currentSpaceFolder(ownerSpace, allPanes);
     // A standalone agnostic chat has no pane id until it is drawn: Herdr hands
     // a mod pane only its layout props. It binds in `bindVisiblePane` on its
     // first on-screen render, never here, because every hidden copy would
@@ -948,9 +951,32 @@ export default class AgentChat extends View {
     return this._storage;
   }
 
+  /** The space that owns this chat pane (or its terminal), falling back to the active space. */
+  ownerSpace(allSpaces = spaces(), allPanes = panes()) {
+    const myPane =
+      (this._paneId && allPanes.find((p) => p.pane === this._paneId)) ||
+      (this.terminal && allPanes.find((p) => p.terminal === this.terminal)) ||
+      null;
+    if (myPane?.tab) {
+      const owned = allSpaces.find((sp) => (sp.tabs ?? []).some((tab) => tab.id === myPane.tab));
+      if (owned) return owned;
+    }
+    return allSpaces.find((sp) => sp.active) || null;
+  }
+
+  /** Effective project folder for the chat's space (pinned location, live pane cwd, or space folder). */
+  currentSpaceFolder(space = null, allPanes = panes()) {
+    const target = space ?? this.ownerSpace(spaces(), allPanes);
+    return resolveSpaceFolder(target, {
+      panes: allPanes,
+      pinnedSpaces: shared("spaces.pinned") ?? [],
+      pinnedLocations: shared("spaces.pinned_locations") ?? null,
+    });
+  }
+
   /** The machine whose catalog and conversations this view uses (`null` = local). */
   catalogMachine() {
-    const activeSpace = spaces().find((sp) => sp.active) || null;
+    const activeSpace = this.ownerSpace();
     if (this.conversation && this.conversation.machine !== undefined && this.conversation.machine !== null) {
       return this.conversation.machine;
     }
@@ -3472,8 +3498,28 @@ export default class AgentChat extends View {
       blocks: this.blocks,
       activeBlocks: this.activeBlocks,
     };
-    const machine = this.conversation?.machine ?? terminalMachine(this.terminal) ?? this.machine ?? this.catalogMachine();
-    const cwd = this.conversation?.cwd || this.cwd || spaces().find((s) => s.active)?.folder || "";
+    const ownerSpace = this.ownerSpace();
+    const spaceCwd = this.currentSpaceFolder(ownerSpace);
+    const liveTermCwd = this.terminal
+      ? terminals().find((t) => t.address === this.terminal)?.cwd || ""
+      : "";
+    const explicitPropCwd = String(props()?.folder || props()?.cwd || "").trim();
+    const machine =
+      this.conversation?.machine ??
+      terminalMachine(this.terminal) ??
+      ownerSpace?.machine ??
+      this.machine ??
+      this.catalogMachine();
+    const cwd = this.terminal
+      ? liveTermCwd || this.conversation?.cwd || this.cwd || spaceCwd
+      : explicitPropCwd || spaceCwd || this.conversation?.cwd || this.cwd || "";
+    if (!this.terminal && cwd) {
+      this.cwd = cwd;
+      if (this.conversation && (this.conversation.generations?.length || 0) === 0) {
+        this.conversation.cwd = cwd;
+        this.conversation.machine = machine ?? null;
+      }
+    }
     const digestBlocks = this.composedBlocksForDigest();
     const frozenBlocks = this.activeBlocks || [];
     const previousRef = this.agentReferenceLine();
@@ -5509,8 +5555,8 @@ export default class AgentChat extends View {
     if (!this.hasFileEditor) return;
 
     const term = terminals().find((t) => t.address === this.terminal);
-    const activeSpace = spaces().find((s) => s.active);
-    const cwd = term?.cwd || activeSpace?.folder || "";
+    const activeSpace = this.ownerSpace();
+    const cwd = term?.cwd || this.conversation?.cwd || this.currentSpaceFolder(activeSpace) || "";
     const resolved = resolveInternalFileLink(trimmed, cwd);
     if (!resolved) return;
 
@@ -9546,15 +9592,28 @@ export default class AgentChat extends View {
     this._paneId = bound;
     if (!this.hostTerminal) claimedStandalonePanes.add(bound);
     if (this.agnostic && !this.terminal) {
+      let restored = false;
       try {
         const saved = shared("agent-chat.activeTerminals")?.[bound];
         if (saved?.terminal && terminals().some((t) => t.address === saved.terminal)) {
           this.terminal = saved.terminal;
           this.agnostic = false;
+          restored = true;
           this.restoreConversation(cx);
           this.update(cx);
         }
       } catch (_e) {}
+      if (!restored) {
+        const ownerSpace = this.ownerSpace(spaces(), all);
+        const explicitPropCwd = String(props()?.folder || props()?.cwd || "").trim();
+        const resolvedCwd = explicitPropCwd || this.currentSpaceFolder(ownerSpace, all);
+        if (ownerSpace) this.machine = ownerSpace.machine ?? null;
+        if (resolvedCwd) this.cwd = resolvedCwd;
+        if (this.conversation && (this.conversation.generations?.length || 0) === 0) {
+          this.conversation.machine = this.machine ?? null;
+          if (resolvedCwd) this.conversation.cwd = resolvedCwd;
+        }
+      }
     }
   }
 
@@ -9656,7 +9715,10 @@ export default class AgentChat extends View {
                     .border_color(t.border)
                     .cursor_pointer()
                     .hover((s) => s.bg(t.hover))
-                    .on_click(() => run("terminal.open", { argv: k.run }))
+                    .on_click(() => {
+                      const folder = this.currentSpaceFolder();
+                      run("terminal.open", { argv: k.run, ...(folder ? { folder } : {}) });
+                    })
                     .child(iconFor(k, 14, t.foreground))
                     .child(div().text_size(12.5).text_color(t.foreground).child(k.name))
                 )

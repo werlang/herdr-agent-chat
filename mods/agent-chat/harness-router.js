@@ -807,4 +807,36 @@ export async function routePrompt({
   }
 }
 
+/**
+ * Resolves a space's effective project folder, matching `spaces-plus`,
+ * `new-pane`, and `new-menu-plus`:
+ *   1. Pinned space's locked location (`spaces.pinned_locations[space.id]`),
+ *   2. First live terminal pane's `cwd` inside that space's tabs,
+ *   3. Herdr's `space.folder`.
+ *
+ * @param {object|null|undefined} space
+ * @param {object} [options]
+ * @param {Array<{tab?: string, cwd?: string|null}>} [options.panes]
+ * @param {string[]} [options.pinnedSpaces]
+ * @param {Record<string, string>|null} [options.pinnedLocations]
+ * @returns {string}
+ */
+export function resolveSpaceFolder(
+  space,
+  { panes = [], pinnedSpaces = [], pinnedLocations = null } = {}
+) {
+  if (!space || typeof space !== "object") return "";
+  const id = space.id;
+  if (id && Array.isArray(pinnedSpaces) && pinnedSpaces.includes(id)) {
+    const loc = pinnedLocations && typeof pinnedLocations === "object" ? pinnedLocations[id] : "";
+    if (typeof loc === "string" && loc.trim()) return loc.trim();
+  }
+  const tabs = new Set((Array.isArray(space.tabs) ? space.tabs : []).map((tab) => tab?.id).filter(Boolean));
+  if (tabs.size > 0 && Array.isArray(panes)) {
+    const live = panes.find((pane) => pane && tabs.has(pane.tab) && typeof pane.cwd === "string" && pane.cwd.trim());
+    if (live) return live.cwd.trim();
+  }
+  return typeof space.folder === "string" ? space.folder.trim() : "";
+}
+
 export { unwrapHandoffPrompt };

@@ -17,6 +17,7 @@ import {
   createPendingSwitch,
   pendingSwitchReady,
   planPromptRoute,
+  resolveSpaceFolder,
   routePrompt,
 } from "../mods/agent-chat/harness-router.js";
 
@@ -670,4 +671,49 @@ test("wrapHandoffPrompt round-trips through submittedPrompt for clean acknowledg
   });
   assert.equal(submittedPrompt(wrapped).body, "Clean user question");
   assert.equal(unwrapHandoffPrompt(wrapped).prompt, "Clean user question");
+});
+
+test("resolveSpaceFolder prefers pinned location, then live space pane cwd, then space.folder", () => {
+  const space = {
+    id: "sp-node-aec",
+    folder: "/Users/pablowerlang",
+    tabs: [{ id: "tb-chat" }, { id: "tb-term" }],
+  };
+  const panes = [
+    { pane: "p1", tab: "tb-other", cwd: "/Users/pablowerlang/other" },
+    { pane: "p2", tab: "tb-chat", cwd: null },
+    { pane: "p3", tab: "tb-term", cwd: "/Users/pablowerlang/workspaces/node-aec/sub" },
+  ];
+
+  // Pinned space uses its locked pinned_locations entry over space.folder and pane cwd.
+  assert.equal(
+    resolveSpaceFolder(space, {
+      panes,
+      pinnedSpaces: ["sp-node-aec"],
+      pinnedLocations: { "sp-node-aec": "/Users/pablowerlang/workspaces/node-aec" },
+    }),
+    "/Users/pablowerlang/workspaces/node-aec"
+  );
+
+  // Unpinned space ignores stale pinned_locations and uses the first live pane cwd in its tabs.
+  assert.equal(
+    resolveSpaceFolder(space, {
+      panes,
+      pinnedSpaces: [],
+      pinnedLocations: { "sp-node-aec": "/Users/pablowerlang/workspaces/stale" },
+    }),
+    "/Users/pablowerlang/workspaces/node-aec/sub"
+  );
+
+  // Without live terminal panes in the space, fall back to space.folder.
+  assert.equal(
+    resolveSpaceFolder(space, {
+      panes: [{ pane: "p1", tab: "tb-other", cwd: "/Users/pablowerlang/other" }],
+      pinnedSpaces: [],
+      pinnedLocations: {},
+    }),
+    "/Users/pablowerlang"
+  );
+
+  assert.equal(resolveSpaceFolder(null), "");
 });
