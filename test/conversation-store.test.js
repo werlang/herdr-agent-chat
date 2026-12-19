@@ -8,7 +8,6 @@ import {
   deleteConversation,
   findConversationByTerminal,
   loadConversation,
-  ownedTerminals,
   promoteTerminalConversation,
   saveConversation,
   CONVERSATIONS_STORAGE_KEY,
@@ -199,23 +198,6 @@ test("appendGeneration works from an empty agnostic conversation", () => {
   assert.equal(next.generations[0].owned, true);
   assert.equal(next.generations[0].seam, null);
   assert.equal(base.activeIndex, -1);
-});
-
-test("ownedTerminals returns unique owned addresses only, excluding external terminals", () => {
-  let conv = promoteTerminalConversation({
-    id: "conv-7",
-    terminal: "t9",
-    harness: "claude-code",
-    owned: false,
-  });
-  conv = appendGeneration(conv, { harness: "codex", terminal: "t10", frozenBlocksOfPrev: [] });
-  conv = appendGeneration(conv, { harness: "opencode", terminal: "rpi5/t20", frozenBlocksOfPrev: [] });
-  conv = appendGeneration(conv, { harness: "copilot", terminal: "t10", frozenBlocksOfPrev: [] });
-  conv = appendGeneration(conv, { harness: "codex", terminal: null, frozenBlocksOfPrev: [] });
-  conv.generations.push({ ...conv.generations[1], id: "dup", owned: true, terminal: "t10" });
-  assert.deepEqual(ownedTerminals(conv), ["t10", "rpi5/t20"]);
-  assert.deepEqual(ownedTerminals({ generations: [] }), []);
-  assert.deepEqual(ownedTerminals(null), []);
 });
 
 function threeGenerations() {

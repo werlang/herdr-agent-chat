@@ -13,7 +13,6 @@ import { readLastSelection } from "../mods/agent-chat/unified-catalog.js";
 import { submittedPrompt } from "../mods/agent-chat/pending-message.js";
 import {
   cancelPendingSwitch,
-  closeOwnedTerminals,
   createPendingSwitch,
   pendingSwitchReady,
   planPromptRoute,
@@ -532,47 +531,6 @@ test("boot failure cleans up the new terminal, keeps the previous harness and re
   assert.equal(await loadConversation(storage, "conv-fail"), null);
 });
 
-test("close() kills and removes only owned terminals and never an external terminal", async () => {
-  const { exec, calls } = fakeExec();
-  let conversation = promoteTerminalConversation({
-    id: "conv-close",
-    terminal: "t1",
-    harness: "claude-code",
-    owned: false,
-  });
-  conversation = appendGeneration(conversation, {
-    harness: "codex",
-    modelId: "gpt-5.4",
-    terminal: "t2",
-    owned: true,
-  });
-  conversation = appendGeneration(conversation, {
-    harness: "opencode",
-    modelId: "glm-5.3",
-    terminal: "t3",
-    owned: true,
-  });
-  conversation = appendGeneration(conversation, {
-    harness: "claude-code",
-    modelId: "sonnet",
-    terminal: "t2",
-    owned: true,
-  });
-
-  const owned = await closeOwnedTerminals({ exec, conversation });
-  assert.deepEqual(owned, ["t2", "t3"]);
-  assert.deepEqual(
-    calls.map((call) => [call.command, call.args]),
-    [
-      ["hc", ["kill", "t2"]],
-      ["hc", ["rm", "t2"]],
-      ["hc", ["kill", "t3"]],
-      ["hc", ["rm", "t3"]],
-    ]
-  );
-  assert.equal(calls.some((call) => call.args.includes("t1")), false);
-});
-
 test("remote selection propagates { on } to OpenCode pre-creation, hc run --on and handoff artifact writes", async () => {
   const storage = memoryStorage();
   const { exec, calls } = fakeExec({
@@ -593,12 +551,15 @@ test("remote selection propagates { on } to OpenCode pre-creation, hc run --on a
     prompt: "Run remote",
     machine: "rpi5",
     cwd: "/home/app",
+    labels: { "agent-chat.owner": "pane:p1" },
     exec,
     storage,
     deliver: async (payload) => delivered.push(payload),
   });
 
   assert.equal(result.action, "spawn");
+  const hcRun = calls.find((call) => call.command === "hc" && call.args[0] === "run");
+  assert.equal(hcRun.args[hcRun.args.indexOf("--label") + 1], "agent-chat.owner=pane:p1");
   assert.equal(result.terminal, "rpi5/t9");
   assert.equal(result.conversation.generations[0].sessionRef, "ses_router1");
   assert.equal(result.conversation.machine, "rpi5");

@@ -137,9 +137,9 @@ import {
   promoteTerminalConversation,
   appendGeneration,
   composeConversationBlocks,
-  ownedTerminals,
   saveConversation,
   loadConversation,
+  listConversations,
   findConversationByTerminal,
 } from "./conversation-store.js";
 import { getHarness, normalizeHarnessId } from "./harness-registry.js";
@@ -147,12 +147,19 @@ import { unwrapHandoffPrompt } from "./portable-handoff.js";
 import {
   activeGeneration as activeGenerationOf,
   cancelPendingSwitch,
-  closeOwnedTerminals,
   pendingSwitchReady,
   resolveSpaceFolder,
   routePrompt,
   selectionFromEntry,
 } from "./harness-router.js";
+import {
+  ownerAlive,
+  ownerKey,
+  ownerLabels,
+  planTerminalGc,
+  runTerminalGc,
+  terminalsToClose,
+} from "./terminal-gc.js";
 
 /** Width of the reading column, in px. */
 const COLUMN = 760;
@@ -621,6 +628,37 @@ class WorkingLine extends View {
 /** Standalone agent-chat pane IDs already claimed by a live view instance. */
 const claimedStandalonePanes = new Set();
 
+/** Live chat views, so the terminal GC spares what they show. */
+const openChats = new Set();
+const TERMINAL_GC_INTERVAL_MS = 30_000;
+/** One pass at a time across every open chat; the first waits a full interval. */
+let lastTerminalGc = Date.now();
+let terminalGcRunning = false;
+/** What the previous pass would have ended: a layout still loading can hide a pane once. */
+let terminalGcSuspects = new Set();
+/** How long a closing chat waits for its pane to go; Herdr allows `close()` 250 ms. */
+const CLOSE_CONFIRM_MS = 180;
+
+/** Herdr's current panes, spaces and terminals, for the terminal GC. */
+const gcWorld = () => ({ panes: panes(), spaces: spaces(), terminals: terminals() });
+
+/** This install's id, so chats on another computer keep their own terminals. */
+function installId() {
+  let id = shared("agent-chat.installId");
+  if (typeof id !== "string" || !id) {
+    id = `app-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+    setShared("agent-chat.installId", id);
+  }
+  return id;
+}
+
+/** Published chats whose pane still exists, including ones not drawn since a reload. */
+function publishedChats(world) {
+  return Object.entries(shared("agent-chat.activeTerminals") || {})
+    .filter(([pane, entry]) => entry && ownerAlive(`pane:${pane}`, world))
+    .map(([, entry]) => entry);
+}
+
 export default class AgentChat extends View {
   init(_props, cx) {
     const p = props();
@@ -928,6 +966,53 @@ export default class AgentChat extends View {
     }
     cx.timer.every(1000, (cx) => this.poll(cx));
     cx.timer.every(15000, (cx) => this.probeFileEditor(cx));
+    if (!this.demo && !checking()) {
+      openChats.add(this);
+      cx.timer.every(TERMINAL_GC_INTERVAL_MS, (cx) => this.collectUnusedTerminals(cx));
+    }
+  }
+
+  /** This chat as the parent of the terminals it spawns (`terminal-gc.js`). */
+  ownerKey() {
+    return ownerKey({ paneId: this._paneId, hostTerminal: this.hostTerminal });
+  }
+
+  /**
+   * Ends spawned harness terminals whose chat is gone, and ones a harness switch
+   * replaced (`terminal-gc.js`). Any open chat runs it, for all of them. A
+   * terminal goes only when two passes in a row agree.
+   */
+  collectUnusedTerminals(cx) {
+    if (terminalGcRunning || Date.now() - lastTerminalGc < TERMINAL_GC_INTERVAL_MS - 1000) return;
+    terminalGcRunning = true;
+    lastTerminalGc = Date.now();
+    cx.spawn(async () => {
+      try {
+        const conversations = await listConversations(this.catalogStorage());
+        const world = gcWorld();
+        const published = publishedChats(world);
+        const chats = [...openChats];
+        const plan = planTerminalGc({
+          appId: installId(),
+          world,
+          conversations,
+          openConversations: new Set(
+            [...published.map((entry) => entry.conversationId), ...chats.map((chat) => chat.conversation?.id)].filter(Boolean)
+          ),
+          inUse: new Set([...published, ...chats].map((chat) => chat.terminal).filter(Boolean)),
+        });
+        // Messages still queued for a replaced agent are delivered first.
+        plan.superseded = plan.superseded.filter(
+          ({ address }) => this.readQueue(this.queueKey(address)).length === 0
+        );
+        const before = terminalGcSuspects;
+        terminalGcSuspects = new Set([...plan.orphans, ...plan.superseded].map(({ address }) => address));
+        await runTerminalGc({ exec, plan, confirmed: (address) => before.has(address) });
+      } catch (_e) {
+      } finally {
+        terminalGcRunning = false;
+      }
+    });
   }
 
   /** Shared storage adapter for the unified catalog, selection and conversations. */
@@ -3562,6 +3647,7 @@ export default class AgentChat extends View {
           machine,
           attachments: null,
           contextSuffix,
+          labels: ownerLabels(installId(), this.ownerKey()),
           exec,
           run,
           storage: this.catalogStorage(),
@@ -9646,27 +9732,40 @@ export default class AgentChat extends View {
   }
 
   /**
-   * Bounded final cleanup on close: removes only background harness terminals
-   * owned by this chat, never external (`owned: false`) terminals.
+   * Ends the terminals this chat spawned, once its pane is really gone. Herdr
+   * also calls this on app quit, where the pane stays and comes back on the next
+   * start: the agents then stay too. Whatever is missed here (a crash, a slow
+   * close) is left to `collectUnusedTerminals`.
    * @param {any} cx
    */
   async close(cx) {
-    if (!this.demo && this._paneId) {
-      claimedStandalonePanes.delete(this._paneId);
-      try {
-        const prev = shared("agent-chat.activeTerminals") || {};
-        if (this._paneId in prev) {
-          const next = { ...prev };
-          delete next[this._paneId];
-          setShared("agent-chat.activeTerminals", next);
-        }
-      } catch (_e) {}
+    openChats.delete(this);
+    if (this._paneId) claimedStandalonePanes.delete(this._paneId);
+    const owner = this.ownerKey();
+    if (this.demo || checking() || !owner) return;
+    const deadline = Date.now() + CLOSE_CONFIRM_MS;
+    while (ownerAlive(owner, gcWorld())) {
+      if (Date.now() >= deadline) return;
+      await new Promise((resolve) => cx.timer.after(15, resolve));
     }
-    if (this.demo || !this.conversation) return;
-    const owned = ownedTerminals(this.conversation);
-    if (owned.length === 0) return;
+    const addresses = terminalsToClose({
+      appId: installId(),
+      owner,
+      conversation: this.conversation,
+      world: gcWorld(),
+      inUse: new Set([...openChats].map((chat) => chat.terminal).filter(Boolean)),
+    });
+    // One command, already started: it outlives the time Herdr allows here.
+    if (addresses.length > 0) {
+      exec("sh", ["-c", 'for t in "$@"; do hc kill "$t"; hc rm "$t"; done', "sh", ...addresses]).catch(() => {});
+    }
     try {
-      await closeOwnedTerminals({ exec, conversation: this.conversation });
+      const prev = shared("agent-chat.activeTerminals") || {};
+      if (this._paneId in prev) {
+        const next = { ...prev };
+        delete next[this._paneId];
+        setShared("agent-chat.activeTerminals", next);
+      }
     } catch (_e) {}
   }
 

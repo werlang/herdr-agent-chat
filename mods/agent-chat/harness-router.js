@@ -22,7 +22,6 @@ import {
   appendGeneration,
   createConversation,
   deleteConversation,
-  ownedTerminals,
   promoteTerminalConversation,
   saveConversation,
 } from "./conversation-store.js";
@@ -219,18 +218,6 @@ export async function removeTerminal({ exec, address } = {}) {
   return true;
 }
 
-/**
- * Cleans up only the terminals the chat owns (`owned === true`). External
- * terminals (`owned: false`) are never touched.
- */
-export async function closeOwnedTerminals({ exec, conversation } = {}) {
-  const addresses = ownedTerminals(conversation);
-  for (const address of addresses) {
-    await removeTerminal({ exec, address });
-  }
-  return addresses;
-}
-
 async function waitForTerminalReady({
   exec,
   run,
@@ -291,6 +278,7 @@ export async function spawnHarness({
   selection = null,
   cwd = "",
   on = null,
+  labels = null,
   wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   now = () => Date.now(),
   timeoutMs = DEFAULT_BOOT_TIMEOUT_MS,
@@ -315,7 +303,7 @@ export async function spawnHarness({
   }
 
   onStatus({ phase: "spawning", harness, label: meta.label });
-  const args = buildHcRunArgs({ argv: spec.argv, cwd, on });
+  const args = buildHcRunArgs({ argv: spec.argv, cwd, on, labels });
   const res = await exec("hc", args);
   if (!res || res.code !== 0) {
     throw new Error(execFailure(res, `Could not start ${meta.label}.`));
@@ -440,6 +428,7 @@ export async function routePrompt({
   machine = null,
   attachments = null,
   contextSuffix = "",
+  labels = null,
   handoffMaxChars,
   exec,
   run = () => null,
@@ -628,6 +617,7 @@ export async function routePrompt({
         selection: navSelection,
         cwd,
         on: machine ?? null,
+        labels,
         wait,
         now,
         timeoutMs,
@@ -717,6 +707,7 @@ export async function routePrompt({
       selection: navSelection,
       cwd,
       on: machine ?? null,
+      labels,
       wait,
       now,
       timeoutMs,

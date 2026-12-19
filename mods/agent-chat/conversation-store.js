@@ -337,25 +337,6 @@ export function appendGeneration(
   return next;
 }
 
-/**
- * Unique terminal addresses the chat owns (`owned === true`) across all
- * generations; external (`owned === false`) terminals are excluded.
- * @param {object} conv
- * @returns {string[]}
- */
-export function ownedTerminals(conv) {
-  const seen = new Set();
-  const out = [];
-  for (const generation of Array.isArray(conv?.generations) ? conv.generations : []) {
-    if (!generation || generation.owned !== true) continue;
-    const terminal = generation.terminal;
-    if (typeof terminal !== "string" || !terminal || seen.has(terminal)) continue;
-    seen.add(terminal);
-    out.push(terminal);
-  }
-  return out;
-}
-
 /** Builds the seam block between two generations. */
 function seamBlock(previous, generation, index) {
   const source = generation?.seam && typeof generation.seam === "object" ? generation.seam : {};
@@ -406,6 +387,15 @@ export function composeConversationBlocks(conv, liveBlocks = []) {
     }
   }
   return out;
+}
+
+/**
+ * Every persisted conversation, oldest saved first.
+ * @param {{get: Function, set: Function}} storage
+ * @returns {Promise<Array<object>>}
+ */
+export async function listConversations(storage) {
+  return (await readStore(storage)).conversations;
 }
 
 /**
