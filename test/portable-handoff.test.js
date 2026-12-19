@@ -291,7 +291,7 @@ test("wrapHandoffPrompt builds a complete envelope followed by two newlines and 
   assert.match(wrapped, /from-label="Claude Code"/);
   assert.match(wrapped, /to-label="Codex"/);
   assert.ok(wrapped.includes(digest));
-  assert.ok(wrapped.includes("still open in Herdr"));
+  assert.ok(wrapped.includes("can be inspected via `hc get` and `hc read`"));
   assert.ok(wrapped.includes("inspect"));
   assert.ok(wrapped.includes("hc"));
   assert.ok(wrapped.includes(handoffPath));

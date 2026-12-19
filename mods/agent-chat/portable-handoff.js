@@ -614,7 +614,7 @@ function parseAttributes(text) {
 
 /**
  * Wraps a digest in a `<handoff-context>` envelope followed by two newlines
- * and the clean user prompt. Names the previous still-open terminal and the
+ * and the clean user prompt. Names the previous terminal and the
  * full transcript artifact, and makes clear the previous terminal is
  * inspectable with `hc`.
  * @param {object} options
@@ -642,7 +642,7 @@ export function wrapHandoffPrompt({
   const body = [
     `## Handoff context${from || to ? ` (${from || "unknown"} → ${to || "unknown"})` : ""}`,
     "",
-    "The previous terminal is still open in Herdr and can be inspected via `hc` (for example `hc get`, `hc read` and `hc send`) using this reference:",
+    "The previous terminal can be inspected via `hc get` and `hc read` using this reference. Its agent has handed over and may already be closed, so do not rely on `hc send` or `hc wait`:",
     ref || "(reference unavailable)",
     "",
     `Full transcript artifact: ${path || "(not saved)"}`,
