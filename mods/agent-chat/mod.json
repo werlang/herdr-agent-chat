@@ -1,8 +1,8 @@
 {
   "name": "agent-chat",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "title": "Agent Chat",
-  "description": "Native chat UI for CLI coding agents, beside or instead of their terminal",
+  "description": "One chat for Claude Code, Codex, OpenCode, Copilot and Antigravity, with mid-conversation agent switching",
   "place": "none",
   "layoutBlock": true,
   "focusable": true
