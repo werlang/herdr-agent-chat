@@ -609,14 +609,15 @@ function workingBar(t, label, spinning) {
 
 /**
  * The working line as its own retained view. Its once-a-second timer redraws
- * only this line, never the feed or the composer, and does nothing at all
- * while the agent is not working (the chat keeps `clock.active` current).
+ * only this line, never the feed or the composer. Once the agent stops or the
+ * chat is hidden (the chat keeps `clock.active` current) it draws one last time
+ * to stop the spinner, then does nothing at all.
  */
 class WorkingLine extends View {
   init(p, cx) {
     this.clock = clockFor(p?.id);
     cx.timer.every(1000, (cx) => {
-      if (this.clock.active) cx.notify();
+      if (this.clock.needsRedraw()) cx.notify();
     });
   }
 

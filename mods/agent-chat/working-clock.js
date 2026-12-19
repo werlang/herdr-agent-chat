@@ -26,6 +26,19 @@ export class WorkingClock {
     this.detail = "";
     this.since = 0;
     this.stepSince = 0;
+    this.wasActive = false;
+  }
+
+  /**
+   * Whether the line must be drawn on this tick: every tick while active, and
+   * once more after it stops. Without that last draw its spinner would keep
+   * turning, which repaints the whole window on every frame.
+   * @returns {boolean}
+   */
+  needsRedraw() {
+    const needed = this.active || this.wasActive;
+    this.wasActive = this.active;
+    return needed;
   }
 
   /**

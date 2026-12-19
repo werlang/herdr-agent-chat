@@ -36,3 +36,14 @@ test("going idle or switching terminal restarts the timers", () => {
   clock.sync({ active: true, detail: "x", key: "t2" }, 50_000);
   assert.equal(clock.label(51_000), "Working · x · 1s");
 });
+
+test("the line redraws while active and exactly once after it stops", () => {
+  const clock = new WorkingClock();
+  assert.equal(clock.needsRedraw(), false);
+  clock.sync({ active: true, detail: "", key: "t1" }, 0);
+  assert.equal(clock.needsRedraw(), true);
+  assert.equal(clock.needsRedraw(), true);
+  clock.sync({ active: false, detail: "", key: "t1" }, 2000);
+  assert.equal(clock.needsRedraw(), true);
+  assert.equal(clock.needsRedraw(), false);
+});
