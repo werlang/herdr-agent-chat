@@ -93,7 +93,7 @@ A very long unbroken string: https://example.com/a/really/long/path/that/keeps/g
 > const quoted = true;
 > \`\`\`
 
-![A local image](/Users/pablowerlang/Documents/Workspaces/herdr/herdr-agent-chat/preview.png)\n\n![A missing image](/tmp/definitely-not-here.png)
+![A local image](preview.png)\n\n![A missing image](/tmp/definitely-not-here.png)
 
 Line one of a hard break  
 line two right after it, and an entity: 5 &lt; 6 &amp; 7 &gt; 3.`;
@@ -102,101 +102,13 @@ line two right after it, and an entity: 5 &lt; 6 &amp; 7 &gt; 3.`;
 export const SHOWCASE_PARTS = SHOWCASE_RAW.split("@@SPLIT@@");
 export const SHOWCASE_MARKDOWN = SHOWCASE_PARTS.join("");
 
-/** A polished English conversation for the README preview: one real coding turn. */
-const PREVIEW_MARKDOWN = `## Streaming session store
-
-The store keeps its last snapshot and emits only the rows that changed. The feed merges them into the existing block keys, so the scroll anchor survives every poll.
-
-### What changed
-
-- [x] \`session-store.js\` diffs each poll against the last snapshot.
-- [x] \`feed.js\` applies the delta in place and keeps the sticky tail.
-- [x] Identical polls cost one comparison and zero repaints.
-
-| Before | After |
-|:-------|:------|
-| Rebuilt every turn | Merges changed rows |
-| Scroll jumped while streaming | Sticky tail stays put |
-
-\`\`\`js
-export function applyDelta(previous, next) {
-  const changed = next.filter((row) => previous.get(row.seq) !== row);
-  return { rows: next, changed };
-}
-\`\`\`
-
-> New turns stream in underneath. The reading window only moves when you scroll.
-
-\`npm test\` — 24 files passed · \`npm run lint\` — clean.`;
-
-/** One user turn that shows the feed, a worked section, and rich Markdown. */
-function previewItems() {
-  const workedMs = 18200;
-  const turn = { turn: 2, workedMs };
-  const tool = (name, input, title, detail) => ({
-    type: "tool",
-    name,
-    input,
-    title,
-    detail,
-    status: "done",
-    ...turn,
-  });
-  return [
-    {
-      type: "user",
-      text: "Add streaming deltas to the session store, then verify the chat stays pinned while it updates.",
-    },
-    {
-      type: "thought",
-      text: "**Tracing the store's read path** The feed rebuilds every block from the polled rows, so the delta needs stable keys and an anchor. I'll diff by row seq, keep the last snapshot, and merge only changed rows.",
-      status: "done",
-      ...turn,
-    },
-    tool("bash", { command: "wc -l src/session-store.js" }, "bash · wc -l session-store.js", "412 src/session-store.js"),
-    tool("bash", { command: "npm test -- session-store" }, "bash · npm test -- session-store", "✔ 18 tests passed"),
-    tool(
-      "edit",
-      {
-        file_path: "src/session-store.js",
-        old_string: "export function snapshot(rows) {\n  return rows.map(toBlock);\n}",
-        new_string:
-          "export function snapshot(rows) {\n  return rows.map(toBlock);\n}\n\nexport function applyDelta(previous, next) {\n  const bySeq = new Map(previous.map((b) => [b.seq, b]));\n  return next.map((row) => bySeq.get(row.seq) ?? toBlock(row));\n}",
-      },
-      "edit · session-store.js",
-      "+ export function applyDelta(previous, next) { … }"
-    ),
-    tool(
-      "edit",
-      {
-        file_path: "src/feed.js",
-        old_string: "this.blocks = snapshot(rows);",
-        new_string: "this.blocks = applyDelta(this.blocks, rows);",
-      },
-      "edit · feed.js",
-      "merge the delta into the existing blocks"
-    ),
-    tool("bash", { command: "npm run lint" }, "bash · npm run lint", "24 files, no issues"),
-    { type: "assistant", text: PREVIEW_MARKDOWN, seq: 2, ...turn },
-    { type: "user", text: "What happens if I scroll up while it streams?", seq: 3, turn: 3 },
-    {
-      type: "assistant",
-      text: "The window stays frozen where you left it. New turns keep streaming underneath, and **Scroll to end** jumps back to the live tail.",
-      seq: 4,
-      turn: 4,
-    },
-  ];
-}
-
 /**
  * Items for the demo conversation.
- * @param {"opencode"|"claude"|"preview"} [style] opencode groups a turn under
- *   "Worked for…"; claude folds runs of tool calls (its items carry no `turn`);
- *   preview is the curated English turn used for the README screenshot.
+ * @param {"opencode"|"claude"} [style] opencode groups a turn under
+ *   "Worked for…"; claude folds runs of tool calls (its items carry no `turn`).
  * @returns {Array<object>}
  */
 export function demoItems(style = "opencode", part = null) {
-  if (style === "preview") return previewItems();
   const showcase =
     part === "a"
       ? SHOWCASE_PARTS[0].trimEnd()
@@ -268,84 +180,88 @@ export function demoItems(style = "opencode", part = null) {
   ];
 }
 
-/** Two-generation conversation with a portable-handoff seam between them. */
-function multiBlocks() {
+/**
+ * The README preview: one conversation that starts in Claude Code and carries
+ * on in Codex, with a handoff seam between the two.
+ */
+function previewBlocks() {
+  const tool = (name, input, title, detail) => ({ type: "tool", name, input, title, detail, status: "done" });
   const first = itemsToBlocks(
     [
+      { type: "user", text: "Add a retry policy to the sync client and cover it with tests." },
       {
-        type: "user",
-        text: "Add a retry policy to the sync client and cover it with tests.",
+        type: "thought",
+        text: "**Finding the send path** Every request goes through one call in sync-client.js, so the retry belongs there.",
+        status: "done",
       },
-      {
-        type: "tool",
-        name: "edit",
-        input: {
+      tool(
+        "edit",
+        {
           file_path: "src/sync-client.js",
-          old_string: "await send(request);",
-          new_string: "await sendWithRetry(request, { attempts: 4, backoffMs: 250 });",
+          old_string: "export async function sync(request) {\n  return await send(request);\n}",
+          new_string:
+            "const RETRY = { attempts: 4, backoffMs: 250 };\n\nexport async function sync(request) {\n  return await withRetry(() => send(request), RETRY);\n}\n\nexport async function withRetry(task, { attempts, backoffMs }) {\n  for (let attempt = 1; ; attempt++) {\n    try {\n      return await task();\n    } catch (error) {\n      if (!error.transient || attempt === attempts) throw error;\n      await sleep(backoffMs * 2 ** (attempt - 1));\n    }\n  }\n}",
         },
-        title: "edit · sync-client.js",
-        detail: "+ await sendWithRetry(request, { attempts: 4, backoffMs: 250 });",
-        status: "done",
-        action: "edit",
-      },
-      {
-        type: "tool",
-        name: "bash",
-        input: { command: "npm test -- sync-client" },
-        title: "bash · npm test -- sync-client",
-        detail: "✔ retries transient failures\n✔ stops after the fourth attempt\nℹ pass 12",
-        status: "done",
-        action: "command",
-      },
+        "edit · sync-client.js",
+        "The file has been updated."
+      ),
+      tool(
+        "edit",
+        {
+          file_path: "test/sync-client.test.js",
+          old_string: "",
+          new_string:
+            'test("retries a transient failure", async () => {\n  const send = failing({ times: 2 });\n  assert.equal(await withRetry(send, RETRY), "ok");\n});\n\ntest("gives up after the fourth attempt", async () => {\n  await assert.rejects(withRetry(failing({ times: 9 }), RETRY));\n});',
+        },
+        "edit · sync-client.test.js",
+        "The file has been updated."
+      ),
+      tool("bash", { command: "npm test -- sync-client" }, "bash · npm test -- sync-client", "✔ retries a transient failure\n✔ gives up after the fourth attempt\nℹ pass 12"),
       {
         type: "assistant",
-        text: "## Retry policy\n\nThe sync client now retries transient failures with exponential backoff (250 ms, 500 ms, 1 s) up to four attempts. Tests cover success after a retry and the final failure path.",
+        text: "The sync client now retries **transient failures** up to four times, with backoff. Both new tests pass.",
         seq: 2,
       },
     ],
     false
   );
-
   const second = itemsToBlocks(
     [
-      {
-        type: "user",
-        text: "Continue from here: port the same retry policy to the upload worker and verify the failure path.",
-      },
-      {
-        type: "tool",
-        name: "read",
-        input: { file_path: "src/upload-worker.js" },
-        title: "read · upload-worker.js",
-        detail: "export async function upload(job) {\n  return post(job);\n}",
-        status: "done",
-        action: "read",
-      },
+      { type: "user", text: "Now do the same for the upload worker." },
+      tool(
+        "edit",
+        {
+          file_path: "src/upload-worker.js",
+          old_string: "export const upload = (job) => post(job);",
+          new_string:
+            'import { withRetry } from "./sync-client.js";\n\nexport const upload = (job) =>\n  withRetry(() => post(job), { attempts: 4, backoffMs: 250 });',
+        },
+        "edit · upload-worker.js",
+        "The file has been updated."
+      ),
+      tool("bash", { command: "npm test" }, "bash · npm test", "ℹ pass 31"),
       {
         type: "assistant",
-        text: "The upload worker now shares `sendWithRetry`, with the same four-attempt budget and exponential backoff. Its failure-path test asserts the last error is surfaced after the final attempt.",
+        text: "Done. `upload-worker.js` reuses `withRetry` with the same limits:\n\n- [x] Transient errors are retried\n- [x] The last error still reaches the caller\n- [x] All 31 tests pass",
         seq: 4,
       },
     ],
     false
   );
-
   const seam = {
     type: "seam",
-    id: "seam-demo-multi",
+    id: "seam-demo-preview",
     fromHarness: "claude-code",
-    fromModel: "Claude Opus",
+    fromModel: "Claude Opus 5.5",
     toHarness: "codex",
-    toModel: "Codex GPT-5.4",
+    toModel: "GPT-6-Luna",
     fromTerminal: "t1",
-    handoffPath: "/tmp/herdr-handoff.multi/handoff.md",
+    handoffPath: "/tmp/herdr-handoff.demo/handoff.md",
     digestPreview:
-      "# Handoff context From: Claude Code → Codex · Initial goal: Add a retry policy to the sync client · Edited files: src/sync-client.js (+1 −1)",
+      "# Handoff context From: Claude Code → Codex · Initial goal: Add a retry policy to the sync client · Edited files: src/sync-client.js, test/sync-client.test.js",
     at: "2026-01-02T03:04:05.000Z",
     generationIndex: 1,
   };
-
   return [
     ...first.map((block) => ({ ...block, generationIndex: 0 })),
     seam,
@@ -355,10 +271,10 @@ function multiBlocks() {
 
 /**
  * Feed blocks for the demo conversation.
- * @param {"opencode"|"claude"|"preview"|"multi"} [style]
+ * @param {"opencode"|"claude"|"preview"} [style]
  * @returns {Array<object>}
  */
 export function demoBlocks(style = "opencode", part = null) {
-  if (style === "multi") return multiBlocks();
+  if (style === "preview") return previewBlocks();
   return itemsToBlocks(demoItems(style, part), false);
 }

@@ -873,7 +873,7 @@ export default class AgentChat extends View {
       } catch (_e) {}
     });
 
-    // `props.demo` ("opencode" | "claude" | "preview" | "multi") shows a fixed
+    // `props.demo` ("opencode" | "claude" | "preview") shows a fixed
     // conversation that uses every element, with no agent behind it. See
     // demo-blocks.js.
     // `props.probe` (inspection): `agent-chat.up` / `agent-chat.down` scroll
@@ -890,9 +890,7 @@ export default class AgentChat extends View {
           ? "claude"
           : this.demo === "preview"
             ? "preview"
-            : this.demo === "multi"
-              ? "multi"
-              : "opencode";
+            : "opencode";
       this.setBlocks(assignKeys(demoBlocks(demoStyle, p?.part ?? null), []));
       this.activeBlocks = this.blocks;
       this.windowStart = Math.max(0, this.blocks.length - FEED_WINDOW);
@@ -6732,7 +6730,10 @@ export default class AgentChat extends View {
   currentModelInfo() {
     // A demo has no terminal behind it; the composer still names a model so
     // the preview looks like a real session.
-    if (this.demo) return { model: "Claude Opus 5.5", effort: "high" };
+    if (this.demo) {
+      const seam = this.blocks.findLast((block) => block.type === "seam");
+      return { model: seam?.toModel || "Claude Opus 5.5", effort: "high" };
+    }
     const agent = findAgent(this.terminal);
     const app = agentApp(agent);
     if (app === "codex") {
@@ -8147,7 +8148,10 @@ export default class AgentChat extends View {
 
   /** The provider line shown under the model name in the control. */
   modelProviderLabel(ctx) {
-    if (this.demo) return "Claude Code";
+    if (this.demo) {
+      const seam = this.blocks.findLast((block) => block.type === "seam");
+      return getHarness(seam?.toHarness)?.label || "Claude Code";
+    }
     if (ctx.isOpenCode) {
       const model = this.currentOpenCodeModel();
       const id = this.pendingModel?.provider || (model ? this.providers[model.providerID] || model.providerID : null);
