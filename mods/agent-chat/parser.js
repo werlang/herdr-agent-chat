@@ -22,6 +22,42 @@ export function stripAnsi(str) {
 }
 
 /**
+ * Cuts a side panel off the screen's rows. Claude Code can draw a second
+ * column (file previews, diffs) right of a `│` divider at a fixed column; read
+ * as one line, each row mixes the conversation with the panel. The divider is
+ * the column, past the left margin, where the most rows hold `│`/`┃`; only
+ * those rows are cut, so full-width rules and the composer below stay whole.
+ * A box's right border is cut the same way, which only drops the border.
+ * Row count and order are kept, so line indices stay valid.
+ * @param {string[]} lines screen rows without ANSI codes
+ * @returns {string[]}
+ */
+export function stripSidePanel(lines) {
+  const counts = new Map();
+  for (const line of lines) {
+    for (let c = 20; c < line.length; c++) {
+      const ch = line[c];
+      if (ch === "│" || ch === "┃") counts.set(c, (counts.get(c) || 0) + 1);
+    }
+  }
+  let col = -1;
+  let best = 7;
+  for (const [c, n] of counts) {
+    if (n > best || (n === best && col >= 0 && c > col)) {
+      col = c;
+      best = n;
+    }
+  }
+  if (col < 0) return lines;
+  return lines.map((line) => (line[col] === "│" || line[col] === "┃" ? line.slice(0, col).trimEnd() : line));
+}
+
+/** Screen rows without ANSI codes or a side panel. */
+function screenRows(text) {
+  return stripSidePanel(stripAnsi(text).split("\n"));
+}
+
+/**
  * Reads an agent's current quota/usage-limit failure from the screen above its
  * idle composer (Antigravity or Codex). Other output below the error (such as a
  * permission dialog or a new prompt) makes it historical, even if the error is
@@ -36,7 +72,7 @@ export function stripAnsi(str) {
  * @returns {string[]}
  */
 function tailLines(text, count, nonblank = false) {
-  const lines = stripAnsi(text).split("\n");
+  const lines = screenRows(text);
   if (!nonblank) return lines.slice(-count);
   const tail = [];
   for (let i = lines.length - 1; i >= 0 && tail.length < count; i--) {
@@ -130,7 +166,7 @@ function isIdleComposer(line) {
  */
 export function parseScreenChoice(text, { requireConfirmation = false } = {}) {
   // The menu sits in the last 40 lines; its heading at most 14 above that.
-  const screen = stripAnsi(text).trimEnd().split("\n");
+  const screen = screenRows(stripAnsi(text).trimEnd());
   const offset = Math.max(0, screen.length - 80);
   const lines = screen.slice(offset).map((line) => {
     const start = line.replace(/^\s*[│┃]\s?/, "").trimEnd();
@@ -218,7 +254,7 @@ export function resolveReportedStatus(status, text, hasPendingQuestion = false) 
 }
 
 export function terminalQuotaFailure(text) {
-  const lines = stripAnsi(text).trimEnd().split("\n");
+  const lines = screenRows(stripAnsi(text).trimEnd());
   return antigravityQuotaFailure(lines) || codexQuotaFailure(lines);
 }
 
@@ -362,7 +398,7 @@ function stripBottomChrome(lines) {
  * @returns {Array<object>}
  */
 export function parseConversation(rawText) {
-  const clean = stripAnsi(rawText);
+  const clean = screenRows(rawText).join("\n");
   let rawLines = clean.split("\n");
   const choice = parseScreenChoice(clean, { requireConfirmation: true });
   if (choice) rawLines = rawLines.slice(0, choice.start);

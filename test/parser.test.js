@@ -1,5 +1,5 @@
 import assert from "node:assert";
-import { parseConversation, stripAnsi, terminalQuotaFailure, screenAwaitsChoice, parseScreenChoice, resolveReportedStatus } from "../mods/agent-chat/parser.js";
+import { parseConversation, stripAnsi, terminalQuotaFailure, screenAwaitsChoice, parseScreenChoice, resolveReportedStatus, stripSidePanel } from "../mods/agent-chat/parser.js";
 
 // Test 1: stripAnsi
 const ansiText = "\x1b[32mHello\x1b[0m \x1b[1mWorld\x1b[0m\r\n";
@@ -427,4 +427,26 @@ assert.strictEqual(
   assert.ok(!feedText.includes("/help show help"), feedText);
   assert.ok(!feedText.includes("ctrl+e change environment"), feedText);
   assert.ok(feedText.includes("trusted folders"), feedText);
+}
+
+// Claude Code's side panel (file previews) right of a │ divider stays out of
+// the menu, its heading and the conversation.
+{
+  const screen = "  Ran 5 shell commands                                                  │ 19 +- `internalId` on normalized courses\n                                                                        │    +is for queries only.\n⏺ Os dados do EduPage estão disponíveis (53 turmas). Agora leio:        │ 20  - A discipline is `complete` when\n                                                                        │\n─────────────────────────────────────────────────────────               │──────────────────────────────\n ☐ Outros campos  ☐ Conjunta  ✔ Submit  →                               │AGENTS.md                [ ask ]\n                                                                        │──────────────────────────────\nHoje a disciplina também tem código e matriz. O que faço com eles?      │ 38  - Development stack: `docker\n                                                                        │ 40  - Playwright sidecar: `docker\n❯ 1. Remover de tudo (Recomendado)                                      │ 41 -- API DB migrations: `docker\n  2. Só esconder do formulário                                          │\n  3. Type something else                                                │\n                                                                        │\nEnter to select · ↑/↓ to navigate · Esc to cancel                       │";
+  const choice = parseScreenChoice(screen);
+  assert.deepStrictEqual(choice.options.map((o) => o.label), [
+    "Remover de tudo (Recomendado)",
+    "Só esconder do formulário",
+    "Type something else",
+  ]);
+  assert.strictEqual(choice.title, "☐ Outros campos  ☐ Conjunta  ✔ Submit  →");
+  assert.deepStrictEqual(choice.body, ["Hoje a disciplina também tem código e matriz. O que faço com eles?"]);
+  assert.strictEqual(choice.confirmed, true);
+  assert.ok(screenAwaitsChoice(screen));
+  const lines = stripSidePanel(screen.split("\n"));
+  assert.ok(lines.every((line) => !line.includes("│")));
+  assert.strictEqual(lines.length, screen.split("\n").length);
+  // A screen with no divider is left as it is.
+  const plain = ["❯ 1. Yes", "  2. No"];
+  assert.strictEqual(stripSidePanel(plain), plain);
 }
