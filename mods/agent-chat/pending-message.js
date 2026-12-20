@@ -80,13 +80,80 @@ export function acknowledgePendingMessages(entries, turns, ownSenders = []) {
     const sender = senderIdentity(turn.from ?? unwrapHc(turn.text)?.from);
     if (sender && !own.has(sender)) continue;
     const actual = submittedPrompt(turn.text);
-    const index = remaining.findIndex(({ expected }) => expected && expected.media === actual.media && (
-      expected.body === actual.body ||
-      (expected.media > 0 && expected.body.replaceAll(" ", "") === actual.body.replaceAll(" ", ""))
-    ));
+    const index = remaining.findIndex(({ expected }) => samePrompt(expected, actual));
     if (index >= 0) remaining.splice(index, 1);
   }
   return remaining;
+}
+
+/**
+ * Whether a recorded prompt is the one a pending send expects. Spacing is
+ * ignored: harnesses rewrap, trim or join lines when they record a prompt.
+ * @param {{body: string, media: number}|null} expected
+ * @param {{body: string, media: number}} actual
+ */
+function samePrompt(expected, actual) {
+  if (!expected || expected.media !== actual.media) return false;
+  return expected.body === actual.body || expected.body.replace(/\s+/g, "") === actual.body.replace(/\s+/g, "");
+}
+
+/** The newest user turn of a feed, as submittedPrompt sees it, or null. */
+function newestPrompt(blocks) {
+  const turn = (blocks || []).findLast((block) => block.type === "user");
+  return turn ? submittedPrompt(turn.text) : null;
+}
+
+/** How long a finished agent may leave a delivered send unrecorded. */
+export const PENDING_SETTLE_MS = 5000;
+/** How long a delivered send may wait for an agent that never starts working. */
+export const PENDING_IDLE_LIMIT_MS = 30000;
+
+/**
+ * Marks a pending send as delivered to the terminal (`hc send` succeeded).
+ * Remembers whether the feed's newest prompt already reads the same, so a
+ * repeated prompt is not confirmed by the earlier copy.
+ * @param {object} entry pending send
+ * @param {Array<object>} blocks the feed at delivery
+ * @param {number} now
+ */
+export function markPendingDelivered(entry, blocks, now) {
+  if (!entry || entry.deliveredAt != null) return;
+  entry.deliveredAt = now;
+  const newest = newestPrompt(blocks);
+  entry.tailMatchedAtSend = Boolean(newest && samePrompt(entry.expected, newest));
+}
+
+/**
+ * Settles delivered sends the turn diff missed, so a provisional bubble never
+ * outlives what the agent shows (a reload would drop it anyway):
+ * - the feed's newest prompt is the expected one (and was not at delivery);
+ * - the agent worked and is idle again for `PENDING_SETTLE_MS`: its turn is
+ *   over, so the transcript is the truth, whether or not it recorded the send;
+ * - the agent stayed idle for `PENDING_IDLE_LIMIT_MS` after delivery.
+ * Sends not yet delivered, and agents waiting on a prompt (`blocked`), stay.
+ * Mutates each entry's status bookkeeping.
+ * @param {Array<object>} entries pending sends
+ * @param {{blocks: Array<object>, status: string, now: number}} state
+ * @returns {Array<object>} entries still pending
+ */
+export function settlePendingMessages(entries, { blocks, status, now }) {
+  const newest = newestPrompt(blocks);
+  return entries.filter((entry) => {
+    if (entry.deliveredAt == null) return true;
+    if (newest && !entry.tailMatchedAtSend && samePrompt(entry.expected, newest)) return false;
+    if (status === "working") {
+      entry.sawWorking = true;
+      entry.idleSince = null;
+      return true;
+    }
+    if (status !== "idle" && status !== "done") {
+      entry.idleSince = null;
+      return true;
+    }
+    entry.idleSince ??= now;
+    if (now - entry.idleSince < PENDING_SETTLE_MS) return true;
+    return !entry.sawWorking && now - entry.deliveredAt < PENDING_IDLE_LIMIT_MS;
+  });
 }
 
 const RULE_LINE = /^[─━]{20,}\s*$/;

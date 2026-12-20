@@ -99,7 +99,14 @@ import {
   CLIPBOARD_SCRIPT, attachmentMarker, attachmentsIn, deliverMessage, nextAttachmentNumber, removeAttachmentMarker,
 } from "./composer-attachments.js";
 import { restoreQueuedText, snapshotQueuedAttachments } from "./queued-message.js";
-import { acknowledgePendingMessages, ensureSubmitted, newUserTurns, submittedPrompt } from "./pending-message.js";
+import {
+  acknowledgePendingMessages,
+  ensureSubmitted,
+  markPendingDelivered,
+  newUserTurns,
+  settlePendingMessages,
+  submittedPrompt,
+} from "./pending-message.js";
 import { ClaudeTranscript } from "./claude-transcript.js";
 import { OpenCodeTranscript } from "./opencode-transcript.js";
 import { CodexTranscript } from "./codex-transcript.js";
@@ -1543,6 +1550,8 @@ export default class AgentChat extends View {
       { active: shown && this.status === "working", detail: this.activeDetail, key: this.terminal || "" },
       Date.now()
     );
+    // A status change alone (no new feed) can settle a delivered bubble.
+    if (this.settlePending()) cx.notify();
     if (shown !== this._shown) {
       this._shown = shown;
       // Drop the working spinner while hidden: it is a native animation, so
@@ -3091,6 +3100,31 @@ export default class AgentChat extends View {
     return entry;
   }
 
+  /** Shows a sent bubble as delivered and starts watching it settle. */
+  markDelivered(terminal, pending) {
+    if (!pending) return;
+    pending.row.provisional = "Awaiting terminal…";
+    const blocks = terminal === this.terminal ? this.activeBlocks || this.blocks : this.historyCache.get(terminal);
+    markPendingDelivered(pending, blocks || [], Date.now());
+  }
+
+  /**
+   * Drops delivered bubbles the turn diff missed (see settlePendingMessages).
+   * @returns {boolean} true when a bubble was dropped
+   */
+  settlePending(blocks = this.activeBlocks || this.blocks) {
+    const entries = this.currentPendingMessages();
+    if (!entries.length) return false;
+    const remaining = settlePendingMessages(entries, { blocks, status: this.status, now: Date.now() });
+    if (remaining.length === entries.length) return false;
+    for (const entry of entries) {
+      if (!remaining.includes(entry)) this.expanded.delete(entry.row.ekey);
+    }
+    if (remaining.length) this.pendingMessages.set(this.terminal, remaining);
+    else this.pendingMessages.delete(this.terminal);
+    return true;
+  }
+
   /** Removes a failed provisional send without changing the recorded transcript. */
   removePendingMessage(terminal, entry) {
     if (!entry) return;
@@ -3113,13 +3147,14 @@ export default class AgentChat extends View {
       newUserTurns(this.activeBlocks || this.blocks, blocks),
       ownSenders
     );
-    if (remaining.length === entries.length) return false;
-    for (const entry of entries) {
-      if (!remaining.includes(entry)) this.expanded.delete(entry.row.ekey);
+    if (remaining.length !== entries.length) {
+      for (const entry of entries) {
+        if (!remaining.includes(entry)) this.expanded.delete(entry.row.ekey);
+      }
+      if (remaining.length) this.pendingMessages.set(this.terminal, remaining);
+      else this.pendingMessages.delete(this.terminal);
     }
-    if (remaining.length) this.pendingMessages.set(this.terminal, remaining);
-    else this.pendingMessages.delete(this.terminal);
-    return true;
+    return this.settlePending(blocks) || remaining.length !== entries.length;
   }
 
   /** Removes a queued message from persisted storage. */
@@ -3178,7 +3213,7 @@ export default class AgentChat extends View {
         }
         await this.sendTextToTerminal(text, { terminal, cx, attachments, reply: steer, pending, contextSuffix });
         this.replaceQueuedMessage(key, id, []);
-        if (pending) pending.row.provisional = "Awaiting terminal…";
+        this.markDelivered(terminal, pending);
         if (promote) await this.steerSent(terminal, prompt, cx);
         if (this.terminal === terminal) {
           if (this.pinned && this._cliPageUps > 0) this.returnToLive(cx);
@@ -3277,7 +3312,7 @@ export default class AgentChat extends View {
       try {
         await this.sendTextToTerminal(val, { terminal, cx, reply: true, pending, contextSuffix });
         delivered = true;
-        if (pending) pending.row.provisional = "Awaiting terminal…";
+        this.markDelivered(terminal, pending);
         if (promote) await this.steerSent(terminal, prompt, cx);
         if (this.terminal === terminal) {
           if (this.pinned && this._cliPageUps > 0) this.returnToLive(cx);
@@ -3551,7 +3586,7 @@ export default class AgentChat extends View {
         contextSuffix: options.contextSuffix || "",
         reply: true,
       });
-      if (pending) pending.row.provisional = "Awaiting terminal…";
+      this.markDelivered(terminal, pending);
       if (this.terminal === terminal) {
         if (this.pinned && this._cliPageUps > 0) this.returnToLive(cx);
         await this.update(cx);

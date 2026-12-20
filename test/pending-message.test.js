@@ -4,7 +4,11 @@ import {
   acknowledgePendingMessages,
   draftStillInComposer,
   ensureSubmitted,
+  markPendingDelivered,
   newUserTurns,
+  PENDING_IDLE_LIMIT_MS,
+  PENDING_SETTLE_MS,
+  settlePendingMessages,
   submittedPrompt,
 } from "../mods/agent-chat/pending-message.js";
 
@@ -124,4 +128,43 @@ test("ensureSubmitted does not press enter when a choice menu is open or turn is
     isPending: () => false,
   });
   assert.deepEqual(pressed, []);
+});
+
+test("a delivered send is settled by the feed's newest prompt even when the diff missed it", () => {
+  const pending = sending("salas aparecem como [object]");
+  markPendingDelivered(pending, [user("Earlier")], 0);
+  const feed = [user("Earlier"), user("salas aparecem\ncomo [object]")];
+  assert.deepEqual(settlePendingMessages([pending], { blocks: feed, status: "working", now: 1 }), []);
+});
+
+test("a repeated prompt is not settled by the copy already on screen", () => {
+  const pending = sending("continue");
+  const feed = [user("continue")];
+  markPendingDelivered(pending, feed, 0);
+  assert.deepEqual(settlePendingMessages([pending], { blocks: feed, status: "done", now: 1 }), [pending]);
+});
+
+test("an undelivered send never settles", () => {
+  const pending = sending("hello");
+  assert.deepEqual(settlePendingMessages([pending], { blocks: [], status: "idle", now: 10 ** 9 }), [pending]);
+});
+
+test("a delivered send settles once the agent worked and is idle again", () => {
+  const pending = sending("hello");
+  markPendingDelivered(pending, [], 0);
+  const settle = (status, now) => settlePendingMessages([pending], { blocks: [], status, now });
+  assert.deepEqual(settle("working", 100), [pending]);
+  assert.deepEqual(settle("done", 200), [pending]);
+  assert.deepEqual(settle("done", 200 + PENDING_SETTLE_MS - 1), [pending]);
+  assert.deepEqual(settle("done", 200 + PENDING_SETTLE_MS), []);
+});
+
+test("a blocked agent keeps the send; one that never starts lets it go after the limit", () => {
+  const pending = sending("hello");
+  markPendingDelivered(pending, [], 0);
+  const settle = (status, now) => settlePendingMessages([pending], { blocks: [], status, now });
+  assert.deepEqual(settle("blocked", PENDING_IDLE_LIMIT_MS * 2), [pending]);
+  assert.deepEqual(settle("idle", PENDING_IDLE_LIMIT_MS), [pending]);
+  assert.deepEqual(settle("idle", PENDING_IDLE_LIMIT_MS + PENDING_SETTLE_MS - 1), [pending]);
+  assert.deepEqual(settle("idle", PENDING_IDLE_LIMIT_MS + PENDING_SETTLE_MS), []);
 });
