@@ -182,19 +182,44 @@ export function parseScreenChoice(text, { requireConfirmation = false } = {}) {
     if (!m) continue;
     const col = lines[i].indexOf(m[2]);
     // Siblings sit at the label's column; deeper lines are descriptions.
+    // A long option can also soft-wrap onto column 0 (indent < col).
     const isOption = (line) => !marker.test(line) && !isConnector(line) && indentOf(line) === col;
     const belongs = (line) =>
       line.trim() !== "" && !isRule(line) && !isConnector(line) && indentOf(line) >= col && !marker.test(line);
+    const isSoftWrap = (idx) =>
+      idx > 0 &&
+      lines[idx].trim() !== "" &&
+      !isRule(lines[idx]) &&
+      !isConnector(lines[idx]) &&
+      !marker.test(lines[idx]) &&
+      indentOf(lines[idx]) < col &&
+      lines[idx - 1].length >= 40;
     let first = i;
-    while (first > 0 && belongs(lines[first - 1])) first--;
+    while (first > 0) {
+      if (belongs(lines[first - 1])) {
+        first--;
+        continue;
+      }
+      let u = first;
+      while (u > 0 && isSoftWrap(u - 1)) u--;
+      if (u < first && u > 0 && belongs(lines[u - 1])) {
+        first = u - 1;
+        continue;
+      }
+      break;
+    }
     let last = i;
-    while (last < lines.length - 1 && belongs(lines[last + 1])) last++;
+    while (last < lines.length - 1 && (belongs(lines[last + 1]) || isSoftWrap(last + 1))) last++;
     const options = [];
     let selected = -1;
     for (let k = first; k <= last; k++) {
       if (k === i) selected = options.length;
       else if (!isOption(lines[k])) continue;
-      const label = (k === i ? m[2] : lines[k].trim()).replace(/^\d+[.)]\s+/, "").trim();
+      let label = (k === i ? m[2] : lines[k].trim()).replace(/^\d+[.)]\s+/, "").trim();
+      while (k < last && isSoftWrap(k + 1)) {
+        k++;
+        label += ` ${lines[k].trim()}`;
+      }
       if (label) options.push({ label });
     }
     if (options.length < 2) return null;

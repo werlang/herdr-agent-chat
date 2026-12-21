@@ -391,6 +391,42 @@ assert.strictEqual(
     "? for shortcuts",
   ].join("\n");
   assert.equal(parseScreenChoice(wrappedPrompt), null);
+
+  // Antigravity Question menu with long options that soft-wrap to column 0.
+  const agyQuestion = [
+    "Question",
+    "────────────────────────────────────────────────────────────────────────",
+    "",
+    "Question 1/2: Como deve funcionar essa área de trabalho compartilhada em /coordenacao?",
+    "",
+    "> 1. (Recommended) Área única unificada: um único semestre (ex: 2027/1) com todos os cursos (INF, TSI, ECA...), disciplinas e áreas",
+    "juntos, usando o filtro de Curso/Turma/Área para navegar – sem seletor de coordenação no topo.",
+    "  2. Manter separado por coordenação: continuar com o seletor de coordenação no topo (cada uma com seus semestres/disciplinas/áreas),",
+    "mas liberar todas as coordenações para todos os coordenadores.",
+    "  3. Write-in...",
+    "",
+    " ↑/↓ Navigate · → Next · enter Select · esc Skip",
+    "esc to cancel                                          auto · Gemini Neon · medium · ⚑ 1 needs you · alt+[ agents",
+  ].join("\n");
+  const q1 = parseScreenChoice(agyQuestion);
+  assert.ok(q1);
+  assert.equal(q1.title, "Question 1/2: Como deve funcionar essa área de trabalho compartilhada em /coordenacao?");
+  assert.equal(q1.selected, 0);
+  assert.equal(q1.confirmed, true);
+  assert.deepEqual(q1.options.map((o) => o.label), [
+    "(Recommended) Área única unificada: um único semestre (ex: 2027/1) com todos os cursos (INF, TSI, ECA...), disciplinas e áreas juntos, usando o filtro de Curso/Turma/Área para navegar – sem seletor de coordenação no topo.",
+    "Manter separado por coordenação: continuar com o seletor de coordenação no topo (cada uma com seus semestres/disciplinas/áreas), mas liberar todas as coordenações para todos os coordenadores.",
+    "Write-in...",
+  ]);
+
+  // Same menu with option 2 selected: walking up must cross option 1's wrapped line.
+  const agyQuestion2 = agyQuestion
+    .replace("> 1. ", "  1. ")
+    .replace("  2. ", "> 2. ");
+  const q2 = parseScreenChoice(agyQuestion2);
+  assert.ok(q2);
+  assert.equal(q2.selected, 1);
+  assert.equal(q2.options.length, 3);
 }
 
 // Test: Copilot's startup boxes and composer chrome never reach the feed.
