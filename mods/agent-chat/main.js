@@ -971,7 +971,7 @@ export default class AgentChat extends View {
       });
     }
     cx.timer.every(1000, (cx) => this.poll(cx));
-    cx.timer.every(15000, (cx) => this.probeFileEditor(cx));
+    cx.timer.every(60000, (cx) => { if (window()?.visible) this.probeFileEditor(cx); });
     if (!this.demo && !checking()) {
       openChats.add(this);
       cx.timer.every(TERMINAL_GC_INTERVAL_MS, (cx) => this.collectUnusedTerminals(cx));
@@ -1544,6 +1544,7 @@ export default class AgentChat extends View {
 
   async poll(cx) {
     if (this.demo) return;
+    if (!window()?.visible && !this._probeOn && (!this.terminal || this.currentQueue().length === 0)) return;
     const shown = this.isShown();
     // Plain state for the working line's own timer: no render happens here.
     this.workingClock.sync(
