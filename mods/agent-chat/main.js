@@ -582,7 +582,9 @@ function bodyFont() {
  * @param {string} label
  * @param {boolean} spinning
  */
-function workingBar(t, label, spinning) {
+const WORKING_GLYPHS = ["◐", "◓", "◑", "◒"];
+
+function workingBar(t, label, spinning, frame = 0) {
   return h_flex()
     .w_full()
     .justify_center()
@@ -603,10 +605,15 @@ function workingBar(t, label, spinning) {
                 .items_center()
                 .gap(8)
                 .child(
-                  svg("mods/agent-chat/icons/refresh.svg")
-                    .size(12)
-                    .text_color(t.working)
-                    .when(spinning, (el) => el.spin(900))
+                  spinning
+                    ? div()
+                        .w(12)
+                        .text_size(12)
+                        .text_color(t.working)
+                        .child(WORKING_GLYPHS[frame % WORKING_GLYPHS.length])
+                    : svg("mods/agent-chat/icons/refresh.svg")
+                        .size(12)
+                        .text_color(t.working)
                 )
                 .child(div().text_size(13).text_color(t.dim).child(label))
             )
@@ -616,20 +623,25 @@ function workingBar(t, label, spinning) {
 
 /**
  * The working line as its own retained view. Its once-a-second timer redraws
- * only this line, never the feed or the composer. Once the agent stops or the
- * chat is hidden (the chat keeps `clock.active` current) it draws one last time
- * to stop the spinner, then does nothing at all.
+ * only this line (no `.spin(900)` 10-FPS GPU loop), never the feed or the
+ * composer. Once the agent stops or the chat is hidden (the chat keeps
+ * `clock.active` current) it draws one last time to stop, then does nothing.
  */
 class WorkingLine extends View {
   init(p, cx) {
     this.clock = clockFor(p?.id);
+    this.frame = 0;
     cx.timer.every(1000, (cx) => {
-      if (this.clock.needsRedraw()) cx.notify();
+      if (!window()?.visible) return;
+      if (this.clock.needsRedraw()) {
+        if (this.clock.active) this.frame = (this.frame + 1) % WORKING_GLYPHS.length;
+        cx.notify();
+      }
     });
   }
 
   render() {
-    return workingBar(theme(), this.clock.label(Date.now()), this.clock.active);
+    return workingBar(theme(), this.clock.label(Date.now()), this.clock.active, this.frame);
   }
 }
 
