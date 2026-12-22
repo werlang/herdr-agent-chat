@@ -1620,6 +1620,15 @@ export default class AgentChat extends View {
         return;
       }
     }
+    const idle =
+      this.status !== "working" &&
+      !this._routingPrompt &&
+      !this.pendingSwitch &&
+      this.currentQueue().length === 0 &&
+      !this._promptMissing;
+    const nowMs = Date.now();
+    if (idle && nowMs - (this._lastIdlePollAt || 0) < 5000) return;
+    this._lastIdlePollAt = nowMs;
     await this.update(cx);
     if (this.pendingSwitch && !this._routingPrompt && pendingSwitchReady(this.status)) {
       this.flushPendingSwitch(cx);
