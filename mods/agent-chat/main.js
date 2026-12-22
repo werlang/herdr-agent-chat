@@ -7994,7 +7994,8 @@ export default class AgentChat extends View {
         const harnessLabel = getHarness(harness)?.label || entry.harnessLabel || harness;
         const provider =
           entry.providerName && entry.providerName !== harnessLabel ? entry.providerName : null;
-        const note = [harnessLabel, provider, entry.id !== entry.label ? entry.id : null]
+        const detailId = entry.raw?.resolvedModel || (entry.id !== entry.label ? entry.id : null);
+        const note = [harnessLabel, provider, detailId !== entry.label ? detailId : null]
           .filter(Boolean)
           .join(" · ");
         const selected = Boolean(
@@ -8052,7 +8053,8 @@ export default class AgentChat extends View {
             String(selection.modelId || "") === String(entry.id) &&
             (selection.providerID || null) === (entry.providerID || null)
         );
-        const note = [entry.providerName, entry.id !== entry.label ? entry.id : null]
+        const detailId = entry.raw?.resolvedModel || (entry.id !== entry.label ? entry.id : null);
+        const note = [entry.providerName, detailId !== entry.label ? detailId : null]
           .filter(Boolean)
           .join(" · ");
         const id = `model-${group.harness}-${entry.providerID || "none"}-${entry.id}`;

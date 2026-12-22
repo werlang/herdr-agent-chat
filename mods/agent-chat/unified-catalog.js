@@ -451,6 +451,7 @@ export function groupCatalogForPicker(entries, { activeHarness = null, query = "
       !matchesModelQuery(query, [
         entry.label,
         entry.id,
+        entry.raw?.resolvedModel,
         entry.harnessLabel,
         entry.harness,
         entry.providerName,

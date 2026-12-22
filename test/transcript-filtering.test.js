@@ -320,6 +320,14 @@ test("harness discovery parsers extract models and capabilities from CLI outputs
         response: {
           models: [
             {
+              value: "default",
+              resolvedModel: "claude-opus-5-6",
+              displayName: "Default (recommended)",
+              description: "Use the default model (currently Opus 5.6)",
+              supportsEffort: true,
+              supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"],
+            },
+            {
               value: "fable",
               resolvedModel: "claude-fable-5-2",
               displayName: "Fable",
@@ -333,10 +341,14 @@ test("harness discovery parsers extract models and capabilities from CLI outputs
     }),
   ].join("\n");
   const claudeModels = parseClaudeModelsResponse(claudeOut);
-  assert.equal(claudeModels.length, 1);
-  assert.equal(claudeModels[0].id, "fable");
-  assert.equal(claudeModels[0].resolvedModel, "claude-fable-5-2");
-  assert.deepEqual(claudeModels[0].efforts, ["low", "medium", "high", "xhigh", "max"]);
+  assert.equal(claudeModels.length, 2);
+  assert.equal(claudeModels[0].id, "default");
+  assert.equal(claudeModels[0].label, "Default (recommended)");
+  assert.equal(claudeModels[0].resolvedModel, "claude-opus-5-6");
+  assert.equal(claudeModels[1].id, "fable");
+  assert.equal(claudeModels[1].label, "Fable 5.2");
+  assert.equal(claudeModels[1].resolvedModel, "claude-fable-5-2");
+  assert.deepEqual(claudeModels[1].efforts, ["low", "medium", "high", "xhigh", "max"]);
 
   const codexOut = [
     '{"id":1,"result":{"userAgent":"herdr"}}',

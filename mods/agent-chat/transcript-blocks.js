@@ -1450,6 +1450,23 @@ export function stickyUserLabel(block) {
 }
 
 /**
+ * Formats a Claude model's display label with its resolved version when the
+ * CLI's `displayName` is an unversioned family name (e.g. "Opus" + "claude-opus-5-6" -> "Opus 5.6").
+ * Preserves "Default (recommended)" and already-versioned display names as-is.
+ * @param {string} id
+ * @param {string} [displayName]
+ * @param {string} [resolvedModel]
+ * @returns {string}
+ */
+function formatClaudeModelLabel(id, displayName, resolvedModel) {
+  const base = displayName || id;
+  if (id === "default" || /\d/.test(base)) return base;
+  const family = String(resolvedModel || "").match(/^claude-([a-z]+)-(\d+)-(\d+)/i);
+  if (family) return `${family[1][0].toUpperCase()}${family[1].slice(1)} ${family[2]}.${family[3]}`;
+  return base;
+}
+
+/**
  * Parses `claude -p --input-format stream-json --output-format stream-json`
  * initialize control_response stdout into discovered model entries.
  * @param {string} stdout
@@ -1465,16 +1482,19 @@ export function parseClaudeModelsResponse(stdout) {
       if (parsed?.type === "control_response" && Array.isArray(models)) {
         return models
           .filter((m) => m && typeof m.value === "string")
-          .map((m) => ({
-            id: m.value,
-            resolvedModel: m.resolvedModel || m.value,
-            label: m.displayName || m.value,
-            note: m.description || "",
-            supportsEffort: Boolean(m.supportsEffort),
-            efforts: Array.isArray(m.supportedEffortLevels)
-              ? m.supportedEffortLevels.map((e) => String(e).toLowerCase()).filter(Boolean)
-              : [],
-          }));
+          .map((m) => {
+            const resolvedModel = m.resolvedModel || m.value;
+            return {
+              id: m.value,
+              resolvedModel,
+              label: formatClaudeModelLabel(m.value, m.displayName, resolvedModel),
+              note: m.description || "",
+              supportsEffort: Boolean(m.supportsEffort),
+              efforts: Array.isArray(m.supportedEffortLevels)
+                ? m.supportedEffortLevels.map((e) => String(e).toLowerCase()).filter(Boolean)
+                : [],
+            };
+          });
       }
     } catch (_e) {}
   }
