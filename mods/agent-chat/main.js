@@ -8124,7 +8124,7 @@ export default class AgentChat extends View {
               .child(selection?.modelLabel || selection?.modelId || "Models")
           )
           .when(this.catalogLoading, (el) =>
-            el.child(svg("mods/agent-chat/icons/refresh.svg").size(11).text_color(t.dim).spin(900))
+            el.child(svg("mods/agent-chat/icons/refresh.svg").size(11).text_color(t.dim))
           )
       )
       .when(showSearch, (el) =>
@@ -8930,7 +8930,6 @@ export default class AgentChat extends View {
             .size(13)
             .flex_none()
             .text_color(boot.blocked ? t.blocked || t.accent : t.working)
-            .when(!boot.blocked, (el) => el.spin(900))
         )
         .child(div().flex_1().min_w(0).text_size(12).text_color(t.foreground).child(message))
         .when(Boolean(address && boot.blocked), (el) =>
