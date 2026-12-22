@@ -7809,6 +7809,10 @@ export default class AgentChat extends View {
       .border_color(t.border)
       .overflow_hidden()
       .on_mouse_down_out((_e, cx) => this.dismissModelMenu(cx))
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_mouse_down("right", (_e, cx) => cx.stop_propagation())
+      .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
+      .on_scroll_wheel((_e, cx) => cx.stop_propagation())
       .p(8)
       .child(
         h_flex()
@@ -8092,6 +8096,10 @@ export default class AgentChat extends View {
       .border_color(t.border)
       .overflow_hidden()
       .on_mouse_down_out((_e, cx) => this.dismissModelMenu(cx))
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_mouse_down("right", (_e, cx) => cx.stop_propagation())
+      .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
+      .on_scroll_wheel((_e, cx) => cx.stop_propagation())
       .child(
         h_flex()
           .w_full()
@@ -8301,6 +8309,10 @@ export default class AgentChat extends View {
       .border_color(t.border)
       .overflow_hidden()
       .on_mouse_down_out((_e, cx) => this.dismissModelMenu(cx))
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_mouse_down("right", (_e, cx) => cx.stop_propagation())
+      .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
+      .on_scroll_wheel((_e, cx) => cx.stop_propagation())
       .p(8)
       .child(
         h_flex()
@@ -8672,6 +8684,10 @@ export default class AgentChat extends View {
       .border_color(t.border)
       .overflow_hidden()
       .on_mouse_down_out((_e, cx) => this.dismissModelMenu(cx))
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_mouse_down("right", (_e, cx) => cx.stop_propagation())
+      .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
+      .on_scroll_wheel((_e, cx) => cx.stop_propagation())
       .child(
         h_flex()
           .w_full()
