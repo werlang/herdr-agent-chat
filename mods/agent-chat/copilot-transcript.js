@@ -30,6 +30,9 @@ import {
 /** Copilot tool names whose classifyTool category differs from Copilot's spelling. */
 const CLASSIFY_ALIAS = { rg: "grep", web_fetch: "webfetch", web_search: "websearch" };
 
+/** The tool autopilot ends a turn with; its summary is shown as the reply. */
+const COMPLETE_TOOL = "task_complete";
+
 /**
  * A Copilot model id as its TUI names it: "gpt-5.6-luna" → "GPT-5.6 Luna",
  * "claude-sonnet-4.5" → "Claude Sonnet 4.5", "fusion" → "Fusion".
@@ -116,7 +119,7 @@ function upsertTool(state, callId, name, rawArgs, intention) {
 
 /**
  * Ingests a single parsed Copilot events.jsonl entry into `state`.
- * @param {{items: Array<object>, tools: Map<string, object>, model: string|null, effort: string|null, sessionId: string|null}} state
+ * @param {{items: Array<object>, tools: Map<string, object>, completeCalls: Set<string>, model: string|null, effort: string|null, sessionId: string|null}} state
  * @param {object} entry
  */
 export function ingestCopilotEntry(state, entry) {
@@ -144,6 +147,15 @@ export function ingestCopilotEntry(state, entry) {
     return;
   }
 
+  // Autopilot ends a turn with a `task_complete` call instead of a reply, so
+  // its summary is the turn's answer.
+  if (entry.type === "session.task_complete") {
+    const text = String(data.summary || "").trim();
+    const last = state.items[state.items.length - 1];
+    if (text && !(last?.type === "assistant" && last.text === text)) state.items.push({ type: "assistant", text });
+    return;
+  }
+
   if (entry.type === "user.message") {
     const raw = typeof data.content === "string" ? data.content : textOf(data.content);
     let text = stripHarnessXml(raw) || raw.trim();
@@ -162,6 +174,7 @@ export function ingestCopilotEntry(state, entry) {
     const text = String(data.content || "").trim();
     if (text) state.items.push({ type: "assistant", text });
     for (const req of Array.isArray(data.toolRequests) ? data.toolRequests : []) {
+      if (req?.name === COMPLETE_TOOL) continue;
       if (req?.toolCallId || req?.name) {
         upsertTool(state, req.toolCallId, req.name || "tool", req.arguments, req.intentionSummary);
       }
@@ -171,11 +184,16 @@ export function ingestCopilotEntry(state, entry) {
 
   if (entry.type === "tool.execution_start") {
     if (data.model && !state.model) state.model = data.model;
+    if (data.toolName === COMPLETE_TOOL) {
+      if (data.toolCallId) state.completeCalls.add(data.toolCallId);
+      return;
+    }
     upsertTool(state, data.toolCallId, data.toolName || "tool", data.arguments, data.intentionSummary);
     return;
   }
 
   if (entry.type === "tool.execution_complete") {
+    if (state.completeCalls.has(data.toolCallId)) return;
     const fallbackName =
       data.toolName ||
       (typeof data.toolTelemetry?.properties?.command === "string" ? data.toolTelemetry.properties.command : "") ||
@@ -249,6 +267,7 @@ export class CopilotTranscript {
     this.changed = true;
     this.items = [];
     this.tools = new Map();
+    this.completeCalls = new Set();
     this.model = null;
     this.effort = null;
     this.miss = 0;
@@ -279,6 +298,7 @@ export class CopilotTranscript {
     this.rawLines = [];
     this.items = [];
     this.tools = new Map();
+    this.completeCalls = new Set();
     this.model = null;
     this.effort = null;
     this.checkedAt = 0;
@@ -402,6 +422,7 @@ export class CopilotTranscript {
     this.rawLines = [...older, ...this.rawLines];
     this.items = [];
     this.tools = new Map();
+    this.completeCalls = new Set();
     // Replayed from the start: switch notices compare against earlier values.
     this.model = null;
     this.effort = null;

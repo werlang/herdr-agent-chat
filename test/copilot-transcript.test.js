@@ -42,7 +42,7 @@ const { itemsToBlocks, parseScreenModel } = await import("../mods/agent-chat/tra
 
 /** A fresh ingest state, shaped like the reader's own fields. */
 function state() {
-  return { items: [], tools: new Map(), model: null, effort: null, sessionId: null };
+  return { items: [], tools: new Map(), completeCalls: new Set(), model: null, effort: null, sessionId: null };
 }
 
 /** One turn: prompt, a bash call, a failing view call, then the answer. */
@@ -158,6 +158,32 @@ test("apply_patch string arguments keep their patch for file stats", () => {
   });
   assert.equal(s.items[0].action, "edit");
   assert.deepEqual(s.items[0].changedFiles, ["a.js"]);
+});
+
+test("an autopilot turn ends with its task_complete summary as the reply", () => {
+  const s = state();
+  const summary = "Fixed it.\n\nTests pass.";
+  for (const e of [
+    { type: "user.message", data: { content: "fix it" } },
+    { type: "tool.execution_start", data: { toolCallId: "p", toolName: "apply_patch", arguments: "*** Begin Patch\n*** Update File: a.js\n@@\n-a\n+b\n*** End Patch" } },
+    { type: "tool.execution_complete", data: { toolCallId: "p", success: true, result: { content: "ok" } } },
+    { type: "assistant.message", data: { content: "", toolRequests: [{ toolCallId: "d", name: "task_complete", arguments: { summary } }] } },
+    { type: "tool.execution_start", data: { toolCallId: "d", toolName: "task_complete", arguments: { summary } } },
+    { type: "tool.execution_complete", data: { toolCallId: "d", success: true, result: { content: summary } } },
+    { type: "session.task_complete", data: { summary, success: true } },
+  ]) ingestCopilotEntry(s, e);
+  assert.deepEqual(s.items.map((i) => i.type), ["user", "tool", "assistant"]);
+  const reply = itemsToBlocks(s.items, false).at(-1);
+  assert.equal(reply.text, summary);
+  assert.deepEqual(reply.changedFiles, ["a.js"]);
+  assert.deepEqual([reply.changes[0].added, reply.changes[0].removed], [1, 1]);
+});
+
+test("a completion summary already given as the reply is not repeated", () => {
+  const s = state();
+  ingestCopilotEntry(s, { type: "assistant.message", data: { content: "Done." } });
+  ingestCopilotEntry(s, { type: "session.task_complete", data: { summary: "Done.", success: true } });
+  assert.equal(s.items.length, 1);
 });
 
 test("an unlocated session refreshes to an empty feed, not the raw screen", async () => {
