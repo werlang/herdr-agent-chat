@@ -186,6 +186,22 @@ test("a completion summary already given as the reply is not repeated", () => {
   assert.equal(s.items.length, 1);
 });
 
+test("subagent conversations and injected user messages stay out of the feed", () => {
+  const s = state();
+  for (const e of [
+    { type: "user.message", data: { content: "real ask" } },
+    { type: "user.message", data: { content: "typed", source: "user" } },
+    { type: "user.message", data: { content: "skill text", source: "skill-testing" } },
+    { type: "user.message", data: { content: "<system_notification>x</system_notification>", source: "system" } },
+    { type: "user.message", agentId: "call_1", data: { content: "Find snippets", source: "agent-s1" } },
+    { type: "assistant.message", agentId: "call_1", data: { content: "Found them" } },
+    { type: "tool.execution_start", agentId: "call_1", data: { toolCallId: "x", toolName: "view", arguments: { path: "a" } } },
+    { type: "session.model_change", agentId: "call_1", data: { newModel: "copilot-search-a" } },
+  ]) ingestCopilotEntry(s, e);
+  assert.deepEqual(s.items, [{ type: "user", text: "real ask" }, { type: "user", text: "typed" }]);
+  assert.equal(s.model, null);
+});
+
 test("an unlocated session refreshes to an empty feed, not the raw screen", async () => {
   globalThis.__copilotHome = await mkdtemp(join(tmpdir(), "copilot-test-home-"));
   globalThis.__copilotTerminals = [];

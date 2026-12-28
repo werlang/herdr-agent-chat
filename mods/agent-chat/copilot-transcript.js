@@ -124,6 +124,10 @@ function upsertTool(state, callId, name, rawArgs, intention) {
  */
 export function ingestCopilotEntry(state, entry) {
   if (!entry || typeof entry !== "object") return;
+  // A subagent writes its whole conversation to the parent's journal: its
+  // prompt is not the user's and its replies are not this agent's. The
+  // parent's own tool call already carries the result.
+  if (entry.agentId) return;
   const data = entry.data || {};
 
   if (entry.type === "session.start") {
@@ -157,6 +161,9 @@ export function ingestCopilotEntry(state, entry) {
   }
 
   if (entry.type === "user.message") {
+    // Skill text, memories, notifications and autopilot nudges are also
+    // recorded as user messages, with the source that injected them.
+    if (data.source && data.source !== "user") return;
     const raw = typeof data.content === "string" ? data.content : textOf(data.content);
     let text = stripHarnessXml(raw) || raw.trim();
     if (!text && Array.isArray(data.attachments) && data.attachments.length) {
