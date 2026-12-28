@@ -58,6 +58,8 @@ export function copilotModelLabel(id) {
 function copilotArgs(args) {
   if (!args) return {};
   if (typeof args === "string") {
+    // `apply_patch` takes the bare patch envelope, not an object.
+    if (args.trimStart().startsWith("*** Begin Patch")) return { patch: args };
     try {
       const parsed = JSON.parse(args);
       return parsed && typeof parsed === "object" ? parsed : { description: args };

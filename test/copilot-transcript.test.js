@@ -142,6 +142,24 @@ test("harness XML is stripped from user turns without losing the ask", () => {
   assert.equal(s2.items[0].text, "real ask");
 });
 
+test("apply_patch string arguments keep their patch for file stats", () => {
+  const s = state();
+  ingestCopilotEntry(s, {
+    type: "tool.execution_start",
+    data: {
+      toolCallId: "p",
+      toolName: "apply_patch",
+      arguments: "*** Begin Patch\n*** Update File: a.js\n@@\n-a\n+b\n*** End Patch",
+    },
+  });
+  ingestCopilotEntry(s, {
+    type: "tool.execution_complete",
+    data: { toolCallId: "p", success: true, result: { content: "ok" } },
+  });
+  assert.equal(s.items[0].action, "edit");
+  assert.deepEqual(s.items[0].changedFiles, ["a.js"]);
+});
+
 test("an unlocated session refreshes to an empty feed, not the raw screen", async () => {
   globalThis.__copilotHome = await mkdtemp(join(tmpdir(), "copilot-test-home-"));
   globalThis.__copilotTerminals = [];
