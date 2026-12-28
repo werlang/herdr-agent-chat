@@ -28,7 +28,7 @@ import {
 } from "./jsonl-tail.js";
 
 /** Copilot tool names whose classifyTool category differs from Copilot's spelling. */
-const CLASSIFY_ALIAS = { rg: "grep", web_fetch: "webfetch", web_search: "websearch" };
+const CLASSIFY_ALIAS = { rg: "grep", web_fetch: "webfetch", web_search: "websearch", search_code_subagent: "task" };
 
 /** The tool autopilot ends a turn with; its summary is shown as the reply. */
 const COMPLETE_TOOL = "task_complete";
