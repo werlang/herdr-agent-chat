@@ -95,6 +95,7 @@ import { clockFor } from "./working-clock.js";
 import { demoBlocks } from "./demo-blocks.js";
 import { pickBodyFont } from "./body-font.js";
 import { promoteQueuedMessage } from "./steer.js";
+import { sendWhenSettled } from "./settled-send.js";
 import {
   CLIPBOARD_SCRIPT, attachmentMarker, attachmentsIn, deliverMessage, nextAttachmentNumber, removeAttachmentMarker,
 } from "./composer-attachments.js";
@@ -2972,17 +2973,18 @@ export default class AgentChat extends View {
     const machine = terminalMachine(terminal);
     const localAddr = terminalLocalAddress(terminal);
     const args = ["send", ...(force ? ["--force"] : []), "--", localAddr, text];
+    const wait = (ms) => new Promise((resolve) => (cx ? cx.timer.after(ms, resolve) : setTimeout(resolve, ms)));
     if (!machine) {
       // Strip HC_TERMINAL_ID so `hc` does not tag a panel send as an
       // inter-agent message from this pane's terminal (`<hc from="tX">`):
       // the typed text then arrives plain or with the local ppid tag, and
       // the sticky pill/feed do not credit it to another terminal.
-      const res = await exec("env", ["-u", "HC_TERMINAL_ID", "hc", ...args]);
+      const res = await sendWhenSettled({ send: () => exec("env", ["-u", "HC_TERMINAL_ID", "hc", ...args]), wait });
       if (res.code !== 0) {
         throw new Error((res.stderr || res.stdout || "").trim() || `hc send failed (${res.code})`);
       }
     } else {
-      const res = await exec("hc", args, { on: machine });
+      const res = await sendWhenSettled({ send: () => exec("hc", args, { on: machine }), wait });
       if (res.code !== 0) {
         throw new Error((res.stderr || res.stdout || "").trim() || `hc ${args[0]} failed (${res.code})`);
       }
