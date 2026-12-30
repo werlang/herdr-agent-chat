@@ -126,6 +126,7 @@ import {
 } from "./copilot-models.js";
 import { nextRevealLength, revealStart, REVEAL_STEP_MS } from "./paced-reveal.js";
 import { currentPromptKey, promptOutline } from "./prompt-outline.js";
+import { AUTO_TAB_NAMES_KEY, isAutoTabName, promptTitle, rememberTabName } from "./tab-title.js";
 import { remapByEkey, renameRows, shiftedEkeys } from "./frozen-keys.js";
 import { changeTotals, fileDiff, turnTools } from "./change-stats.js";
 import { agentReference } from "./agent-reference.js";
@@ -3106,6 +3107,7 @@ export default class AgentChat extends View {
   addPendingMessage(terminal, text, cx, { withAttachments, follow }) {
     // Native session commands can change the screen without recording a user turn.
     if (!withAttachments && /^\/(?:model|models|effort|new|resume|sessions|clear|compact|help)(?:\s|$)/i.test(text)) return null;
+    this.autoRenameTab(text);
     const key = `pending-user-${++this._pendingMessageId}`;
     const row = { type: "user", key, ekey: key, text, provisional: "Sending…" };
     annotateRows([row]);
@@ -3668,9 +3670,6 @@ export default class AgentChat extends View {
     const previousRef = this.agentReferenceLine();
     const fromLabel = this.selectionHarnessLabel({ harness: this.activeHarness() });
     const toLabel = this.selectionHarnessLabel(selection);
-    if (!before.terminal || (before.agnostic && (before.blocks?.length || 0) === 0)) {
-      this.autoRenameTab(prompt);
-    }
     this._routingPrompt = true;
     cx.spawn(async (cx) => {
       let delivered = false;
@@ -9709,28 +9708,24 @@ export default class AgentChat extends View {
     }
   }
 
-  /** Auto-renames this tab from the first prompt when it still has a default title. */
+  /** Names this chat's tab after the prompt just sent, unless the user named the tab. */
   autoRenameTab(prompt) {
-    if (this.demo || checking() || this._tabAutoRenamed) return;
-    const raw = String(prompt || "")
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .find(Boolean);
-    if (!raw) return;
-    const clean = raw.replace(/\s+/g, " ");
-    const title = clean.length > 42 ? `${clean.slice(0, 41).trimEnd()}…` : clean;
-    this.publishActiveTerminal();
-    const myPane = this._paneId ? panes().find((p) => p.pane === this._paneId) : null;
-    if (!myPane?.tab) return;
-    const tab = spaces().flatMap((s) => s.tabs || []).find((t) => t.id === myPane.tab);
-    const currentName = String(tab?.name || "").trim();
-    if (currentName && currentName !== "Agent Chat" && !/^tb\d+$/.test(currentName)) {
-      this._tabAutoRenamed = true;
-      return;
-    }
-    this._tabAutoRenamed = true;
+    if (this.demo || checking()) return;
+    const title = promptTitle(prompt);
+    if (!title) return;
     try {
-      run("tab.rename", { id: myPane.tab, name: title });
+      const all = panes();
+      const own =
+        (this._paneId && all.find((p) => p.pane === this._paneId)) ||
+        (this.hostTerminal && all.find((p) => p.terminal === this.hostTerminal));
+      if (!own?.tab) return;
+      const tab = spaces().flatMap((s) => s.tabs || []).find((t) => t.id === own.tab);
+      if (!tab) return;
+      const names = shared(AUTO_TAB_NAMES_KEY) || {};
+      const prompts = (this.composedBlocksForDigest() || []).filter((b) => b.type === "user").map((b) => b.text);
+      if (!isAutoTabName(tab.name, { remembered: names[own.tab], prompts })) return;
+      if (tab.name !== title) run("tab.rename", { id: own.tab, name: title });
+      setShared(AUTO_TAB_NAMES_KEY, rememberTabName(names, own.tab, title));
     } catch (_e) {}
   }
 
