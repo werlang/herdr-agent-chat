@@ -22,6 +22,7 @@ Colors come from the active Herdr theme. Body text uses the first installed of I
 - **New chat**: no terminal exists until the first prompt, which starts the selected agent in the space's folder.
 - **Switching agents**: pick a model from another agent and send. The new agent gets your prompt, a digest of the conversation, and the path of a file with the full transcript. If the current agent is working, the switch waits for it, or you can stop it and switch. The replaced terminal is closed after the new agent's first turn, and Peek still shows its history.
 - **Sending**: Enter sends and Shift+Enter adds a line. Steer delivers now; Queue waits for the agent to be free and survives a reload.
+- **Tab name**: each prompt sent names the tab after its first line. A name you typed yourself is kept.
 - **Model control**: opens on the effort slider. The model name opens a searchable list that starts with recent models. Releasing the slider applies model and effort together.
 - **Clicks**: a fold row opens its details, a file chip opens that turn's diff over the feed, a rail line jumps to its prompt. Esc closes a diff. Right-click a message for its actions.
 - **Scrolling**: the newest turn stays at the bottom. Scrolling up freezes the view, and the "Scroll to end" pill returns to the live end. A pill at the top shows the last prompt when no prompt is in view.
