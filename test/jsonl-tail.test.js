@@ -10,11 +10,14 @@ import { join } from "node:path";
 const HERDR_MOCK = `
 import { execFile } from "node:child_process";
 globalThis.__execCalls = 0;
+globalThis.__maxStdout = 0;
 export function exec(cmd, args = []) {
   globalThis.__execCalls++;
   return new Promise((resolve) => {
     execFile(cmd, args, { maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
       globalThis.__execStderr = (globalThis.__execStderr || "") + (stderr || "");
+      const len = Buffer.byteLength(stdout || "");
+      if (len > globalThis.__maxStdout) globalThis.__maxStdout = len;
       resolve({ code: err ? 1 : 0, stdout: stdout || "" });
     });
   });
@@ -33,6 +36,7 @@ registerHooks({
 const {
   readJsonlTail,
   readJsonlAppended,
+  readJsonlRange,
   followJsonl,
   parseAppendedOutput,
   WATCHED_REREAD_MS,
@@ -222,4 +226,85 @@ test("an empty transcript reads cleanly", async () => {
   assert.equal(tail.totalLines, 0);
   assert.equal(tail.offset, 0);
   assert.equal(globalThis.__execStderr, "");
+});
+
+test("followJsonl chunks large appends under maxBytes without skipping lines", async () => {
+  const initial = '{"i":0}\n';
+  const appended = Array.from({ length: 20 }, (_, i) => JSON.stringify({ i: i + 1, pad: "a".repeat(80) }));
+  const path = await file(initial);
+  const r = reader(Buffer.byteLength(initial), 1);
+  await appendFile(path, appended.join("\n") + "\n");
+
+  globalThis.__maxStdout = 0;
+  const maxBytes = 350;
+  const got = await followJsonl(r, path, Date.now(), maxBytes);
+  assert.deepEqual(got, appended);
+  assert.equal(r.lines, 21);
+  assert.equal(r.offset, Buffer.byteLength(initial + appended.join("\n") + "\n"));
+  // Header line is < 32 bytes, body is capped at maxBytes.
+  assert.ok(globalThis.__maxStdout <= maxBytes + 64, `stdout ${globalThis.__maxStdout} exceeded cap`);
+});
+
+test("followJsonl skips a terminated oversized line and keeps reading after it", async () => {
+  const initial = '{"i":0}\n';
+  const huge = JSON.stringify({ i: 1, blob: "x".repeat(600) });
+  const after = '{"i":2}';
+  const path = await file(initial + huge + "\n" + after + "\n");
+  const r = reader(Buffer.byteLength(initial), 1);
+
+  const got = await followJsonl(r, path, Date.now(), 200);
+  assert.deepEqual(got, [after]);
+  assert.equal(r.offset, Buffer.byteLength(initial + huge + "\n" + after + "\n"));
+});
+
+test("followJsonl waits for an unterminated oversized line at EOF without advancing", async () => {
+  const initial = '{"i":0}\n';
+  const partialHuge = '{"i":1,"blob":"' + "x".repeat(400);
+  const path = await file(initial + partialHuge);
+  const startOffset = Buffer.byteLength(initial);
+  const r = reader(startOffset, 1);
+
+  const first = await followJsonl(r, path, Date.now(), 200);
+  assert.deepEqual(first, []);
+  assert.equal(r.offset, startOffset);
+
+  // Once the oversized line finishes and another line follows, it skips the huge line and reads the next.
+  await appendFile(path, '"}\n{"i":2}\n');
+  const second = await followJsonl(r, path, Date.now(), 200);
+  assert.deepEqual(second, ['{"i":2}']);
+  assert.equal(r.offset, Buffer.byteLength(initial + partialHuge + '"}\n{"i":2}\n'));
+});
+
+test("readJsonlRange chunks large ranges under maxBytes and skips oversized lines", async () => {
+  const records = [
+    '{"i":1,"pad":"' + "a".repeat(60) + '"}',
+    '{"i":2,"pad":"' + "b".repeat(60) + '"}',
+    '{"i":3,"blob":"' + "x".repeat(500) + '"}',
+    '{"i":4,"pad":"' + "c".repeat(60) + '"}',
+    '{"i":5,"pad":"' + "d".repeat(60) + '"}',
+  ];
+  const path = await file(records.join("\n") + "\n");
+
+  globalThis.__maxStdout = 0;
+  const maxBytes = 200;
+  const got = await readJsonlRange(path, 1, 5, null, maxBytes);
+  assert.deepEqual(got, [records[0], records[1], records[3], records[4]]);
+  assert.ok(globalThis.__maxStdout <= maxBytes + 32, `stdout ${globalThis.__maxStdout} exceeded cap`);
+});
+
+test("readJsonlTail caps its window at maxBytes and drops the cut first line", async () => {
+  const records = Array.from({ length: 6 }, (_, i) => JSON.stringify({ i, pad: "z".repeat(90) }));
+  const content = records.join("\n") + "\n";
+  const path = await file(content);
+
+  globalThis.__maxStdout = 0;
+  const maxBytes = 320;
+  const tail = await readJsonlTail(path, 10, null, 64, maxBytes);
+  assert.equal(tail.totalLines, 6);
+  assert.equal(tail.offset, Buffer.byteLength(content));
+  assert.equal(tail.hasEarlier, true);
+  assert.ok(tail.lines.length >= 2 && tail.lines.length < 6);
+  assert.deepEqual(tail.lines, records.slice(-tail.lines.length));
+  assert.equal(tail.startLine, 6 - tail.lines.length + 1);
+  assert.ok(globalThis.__maxStdout <= maxBytes + 64, `stdout ${globalThis.__maxStdout} exceeded cap`);
 });
