@@ -65,6 +65,112 @@ export function claudeUserText(raw) {
   return cleaned || null;
 }
 
+/**
+ * Keeps only the fields `ClaudeTranscript.ingest` reads, stripping unused entry
+ * types (e.g. `api-request-blob`, hook attachments) and base64 image payloads so
+ * `loadEarlier` replays parsed entries in memory without re-parsing megabytes.
+ * @param {any} entry
+ * @returns {object|null}
+ */
+export function compactClaudeEntry(entry) {
+  if (!entry || entry.isSidechain) return null;
+  if (entry.type === "attachment") {
+    const att = entry.attachment;
+    if (att?.type === "model" && typeof att.model === "string") {
+      return { type: "attachment", attachment: { type: "model", model: att.model } };
+    }
+    if (att?.type === "queued_command" && att.origin?.kind === "human") {
+      const prompt = Array.isArray(att.prompt)
+        ? att.prompt
+            .filter((p) => p?.type === "text" || p?.type === "image")
+            .map((p) => (p.type === "image" ? { type: "image" } : { type: "text", text: p.text }))
+        : att.prompt;
+      return { type: "attachment", attachment: { type: "queued_command", origin: att.origin, prompt } };
+    }
+    return null;
+  }
+  if (entry.type === "system") {
+    if (entry.subtype === "api_error" || entry.level === "warning" || entry.level === "error") {
+      return {
+        type: "system",
+        subtype: entry.subtype,
+        level: entry.level,
+        error: entry.error?.message ? { message: entry.error.message } : undefined,
+        message: entry.message,
+        content: entry.content,
+      };
+    }
+    return null;
+  }
+  if (entry.type === "user") {
+    if (entry.isCompactSummary) return { type: "user", isCompactSummary: true };
+    const content = entry.message?.content;
+    if (typeof content === "string") {
+      return {
+        type: "user",
+        isMeta: entry.isMeta,
+        promptSource: entry.promptSource,
+        origin: entry.origin,
+        turnOrigin: entry.turnOrigin,
+        message: { content },
+      };
+    }
+    if (!Array.isArray(content)) return null;
+    const parts = [];
+    for (const part of content) {
+      if (part?.type === "tool_result") {
+        parts.push({
+          type: "tool_result",
+          tool_use_id: part.tool_use_id,
+          is_error: Boolean(part.is_error),
+          content: clip(textOf(part.content)),
+        });
+      } else if (part?.type === "text") {
+        parts.push({ type: "text", text: part.text });
+      } else if (part?.type === "image") {
+        parts.push({ type: "image" });
+      }
+    }
+    if (!parts.length) return null;
+    return {
+      type: "user",
+      isMeta: entry.isMeta,
+      promptSource: entry.promptSource,
+      origin: entry.origin,
+      turnOrigin: entry.turnOrigin,
+      message: { content: parts },
+    };
+  }
+  if (entry.type === "assistant" && Array.isArray(entry.message?.content)) {
+    return {
+      type: "assistant",
+      effort: entry.effort,
+      message: {
+        id: entry.message.id,
+        model: entry.message.model,
+        content: entry.message.content,
+      },
+    };
+  }
+  return null;
+}
+
+/**
+ * Parses a JSONL line and compacts it for retention; returns null for malformed
+ * or non-conversation records.
+ * @param {string} line
+ * @returns {object|null}
+ */
+function parseClaudeLine(line) {
+  if (!line) return null;
+  try {
+    return compactClaudeEntry(JSON.parse(line));
+  } catch (_e) {
+    // A malformed line is skipped; the rest of the transcript still reads.
+    return null;
+  }
+}
+
 export class ClaudeTranscript {
   constructor(terminal) {
     this.terminal = terminal;
@@ -85,7 +191,7 @@ export class ClaudeTranscript {
     this.pidAt = 0;
     this.startLine = 1;
     this.hasEarlier = false;
-    this.rawLines = [];
+    this.entries = [];
     this._blocks = null;
     this._working = null;
   }
@@ -195,7 +301,7 @@ export class ClaudeTranscript {
     this.miss = null;
     this.startLine = 1;
     this.hasEarlier = false;
-    this.rawLines = [];
+    this.entries = [];
     this._blocks = null;
     this._working = null;
     this.model = null;
@@ -220,13 +326,10 @@ export class ClaudeTranscript {
     const lines = await followJsonl(this, path);
     if (!lines) return null;
     for (const line of lines) {
-      this.rawLines.push(line);
-      if (!line) continue;
-      try {
-        this.ingest(JSON.parse(line));
-      } catch (_e) {
-        // A malformed line is skipped; the rest of the transcript still reads.
-      }
+      const entry = parseClaudeLine(line);
+      if (!entry) continue;
+      this.entries.push(entry);
+      this.ingest(entry);
     }
     const changed = lines.length > 0 || sessionBefore !== this.sessionId || agentWorking !== this._working;
     this._working = agentWorking;
@@ -246,17 +349,20 @@ export class ClaudeTranscript {
     if (!older.length) {
       return { blocks: this._blocks || [], changed: false, hasEarlier: this.hasEarlier };
     }
-    this.rawLines = [...older, ...this.rawLines];
+    const olderEntries = [];
+    for (const line of older) {
+      const entry = parseClaudeLine(line);
+      if (entry) olderEntries.push(entry);
+    }
+    if (!olderEntries.length) {
+      return { blocks: this._blocks || [], changed: true, hasEarlier: this.hasEarlier };
+    }
+    this.entries = [...olderEntries, ...this.entries];
     this.items = [];
     this.tools = new Map();
     this.lastMessageId = null;
     this.queuedPrompts = new Set();
-    for (const line of this.rawLines) {
-      if (!line) continue;
-      try {
-        this.ingest(JSON.parse(line));
-      } catch (_e) {}
-    }
+    for (const entry of this.entries) this.ingest(entry);
     this._blocks = this.blocks(this._working);
     return { blocks: this._blocks, changed: true, hasEarlier: this.hasEarlier };
   }

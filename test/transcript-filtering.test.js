@@ -35,7 +35,7 @@ const {
 } = await import("../mods/agent-chat/transcript-blocks.js");
 const { buildOpenCodePollQuery, buildOpenCodeEarlierQuery, messageItems } = await import("../mods/agent-chat/opencode-data.js");
 const { parseConversation, screenAwaitsChoice } = await import("../mods/agent-chat/parser.js");
-const { claudeUserText, ClaudeTranscript } = await import("../mods/agent-chat/claude-transcript.js");
+const { claudeUserText, ClaudeTranscript, compactClaudeEntry } = await import("../mods/agent-chat/claude-transcript.js");
 const { ingestCodexEntry } = await import("../mods/agent-chat/codex-transcript.js");
 const { ingestAntigravityEntry } = await import("../mods/agent-chat/antigravity-transcript.js");
 const { acknowledgePendingMessages, submittedPrompt } = await import("../mods/agent-chat/pending-message.js");
@@ -774,4 +774,41 @@ test("a failed Codex FileChange counts nothing", async () => {
   const blocks = itemsToBlocks(state.items, false);
   assert.equal(blocks.find((b) => b.type === "tool").hasFailure, true);
   assert.equal(blocks.find((b) => b.type === "assistant").changedFiles, undefined);
+});
+
+test("compactClaudeEntry drops unused records and base64 image payloads while preserving conversation data", () => {
+  assert.equal(compactClaudeEntry({ type: "api-request-blob", message: { content: "x".repeat(1000) } }), null);
+  assert.equal(compactClaudeEntry({ type: "attachment", attachment: { type: "hook_success", output: "ok" } }), null);
+  assert.equal(compactClaudeEntry({ type: "user", isSidechain: true, message: { content: "subagent" } }), null);
+
+  const model = compactClaudeEntry({ type: "attachment", attachment: { type: "model", model: "claude-opus-5-6" } });
+  assert.deepEqual(model, { type: "attachment", attachment: { type: "model", model: "claude-opus-5-6" } });
+
+  const compact = compactClaudeEntry({ type: "user", isCompactSummary: true, message: { content: "long summary" } });
+  assert.deepEqual(compact, { type: "user", isCompactSummary: true });
+
+  const toolResult = compactClaudeEntry({
+    type: "user",
+    message: {
+      content: [
+        {
+          type: "tool_result",
+          tool_use_id: "t1",
+          is_error: false,
+          content: [
+            { type: "image", source: { type: "base64", data: "A".repeat(50000) } },
+            { type: "text", text: "screenshot taken" },
+          ],
+        },
+        { type: "image", source: { type: "base64", data: "B".repeat(50000) } },
+        { type: "text", text: "check this" },
+      ],
+    },
+  });
+  const serialized = JSON.stringify(toolResult);
+  assert.ok(!serialized.includes("AAAA"));
+  assert.ok(!serialized.includes("BBBB"));
+  assert.equal(toolResult.message.content[0].content, "screenshot taken");
+  assert.deepEqual(toolResult.message.content[1], { type: "image" });
+  assert.deepEqual(toolResult.message.content[2], { type: "text", text: "check this" });
 });
